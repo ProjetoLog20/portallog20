@@ -746,6 +746,48 @@ def _parece_exemplo(valor: str) -> bool:
     return bool(re.search(r"(?i)troque|change|your|seu|sua|xxx|<|exemplo|example|aqui|here|placeholder|\*\*\*|senha|password|secret", valor))
 
 
+# Conexao com o PostgreSQL em variaveis separadas (POSTGRES_HOST, DB_NAME...): o portal preenche cada uma.
+PARTES_BANCO = {
+    "db_host": re.compile(r"^(?:POSTGRES(?:QL)?|PG|DB|DATABASE)_?HOST(?:NAME)?$"),
+    "db_porta": re.compile(r"^(?:POSTGRES(?:QL)?|PG|DB|DATABASE)_?PORT$"),
+    "db_nome": re.compile(r"^(?:POSTGRES(?:QL)?_(?:DB|DATABASE|NAME|DB_NAME)|PGDATABASE|DB_(?:NAME|DATABASE)|DATABASE_NAME)$"),
+    "db_usuario": re.compile(r"^(?:POSTGRES(?:QL)?|PG|DB|DATABASE)_?(?:USER|USERNAME)$"),
+    "db_senha": re.compile(r"^(?:POSTGRES(?:QL)?|PG|DB|DATABASE)_?(?:PASSWORD|PASS|PASSWD)$"),
+}
+RE_POSTGRES = re.compile(r"psycopg|asyncpg|pg8000|postgres|[\"']pg[\"']\s*:|npgsql|org\.postgresql", re.I)
+RE_OUTRO_BANCO = re.compile(r"mysql|mariadb|pymysql|mysql2|sqlserver|mssql|pyodbc|oracle", re.I)
+
+
+def _banco_por_partes(repo: Repo, an: dict, achadas: dict) -> None:
+    """Projeto que le o endereco, o nome, o usuario e a senha do PostgreSQL em variaveis separadas.
+
+    Precisa de pelo menos o servidor, o nome do banco e o usuario ou a senha, e de algum sinal de que o
+    banco e PostgreSQL (prefixo POSTGRES/PG, dependencia como psycopg ou o codigo que le as variaveis).
+    Variaveis de teste (ex.: POSTGRES_TEST_DB) nao entram."""
+    papeis: dict[str, list[str]] = {}
+    for nome in achadas:
+        for papel, padrao in PARTES_BANCO.items():
+            if padrao.match(nome):
+                papeis.setdefault(papel, []).append(nome)
+                break
+    if not ("db_host" in papeis and "db_nome" in papeis and ("db_usuario" in papeis or "db_senha" in papeis)):
+        return
+    nomes = [n for lista in papeis.values() for n in lista]
+    _, deps = _requisitos(repo)
+    for arq in ("package.json", "composer.json", "pom.xml", "build.gradle", "go.mod", "Gemfile"):
+        if repo.existe(arq):
+            deps += "\n" + repo.ler(arq)
+    codigo = "\n".join(repo.ler(a) for n in nomes for a in achadas[n]["arquivos"][:3])
+    postgres = any(n.startswith(("POSTGRES", "PG")) for n in nomes) or RE_POSTGRES.search(deps + codigo)
+    if not postgres or (RE_OUTRO_BANCO.search(deps) and not RE_POSTGRES.search(deps)):
+        return
+    an["banco"] = {nome: "{" + papel + "}" for papel, lista in papeis.items() for nome in sorted(lista)}
+    for nome, modelo in an["banco"].items():
+        an["configuracoes"].append({
+            "nome": nome, "rotulo": nome, "tipo": "segredo" if modelo == "{db_senha}" else "texto",
+            "ajuda": "Preenchido automaticamente com o banco do servidor. Altere para usar outro banco."})
+
+
 def _variaveis(repo: Repo, an: dict) -> None:
     """Acha as variáveis de ambiente que o código le e propoe cada uma como configuração."""
     achadas: dict[str, dict] = {}
@@ -805,6 +847,9 @@ def _variaveis(repo: Repo, an: dict) -> None:
         v["exemplo"], v["comentario"] = valor, comentario
         if v["padrao"] is None and valor and not _parece_exemplo(valor) and not VAR_SEGREDO.search(nome):
             v["padrao"] = valor
+
+    if not site and not an.get("banco"):
+        _banco_por_partes(repo, an, achadas)
 
     ja = {c["nome"] for c in an["configuracoes"]} | set(an["segredos"]) | set(an["ambiente"]) | set(an.get("banco") or {})
     expostas = []
