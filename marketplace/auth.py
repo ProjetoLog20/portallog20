@@ -15,6 +15,7 @@ from pathlib import Path
 
 PERFIS = {"admin", "usuario"}
 USUARIO_RE = re.compile(r"^[a-zA-Z0-9._@-]{3,60}$")
+EMAIL_RE = re.compile(r"^[^@\s<>\"]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,}$")
 SENHA_MIN = 8
 
 _SCHEMA = """
@@ -27,7 +28,8 @@ CREATE TABLE IF NOT EXISTS usuarios (
   ativo INTEGER NOT NULL DEFAULT 1,
   trocar_senha INTEGER NOT NULL DEFAULT 1,
   criado_em REAL NOT NULL,
-  ultimo_login REAL
+  ultimo_login REAL,
+  email TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS sessoes (
   token_hash TEXT PRIMARY KEY,
@@ -168,6 +170,7 @@ class Usuario:
     trocar_senha: bool
     ultimo_login: float | None = None
     criado_em: float | None = None
+    email: str = ""
 
     @property
     def admin(self) -> bool:
@@ -184,6 +187,7 @@ def _usuario(row: sqlite3.Row) -> Usuario:
         trocar_senha=bool(row["trocar_senha"]),
         ultimo_login=row["ultimo_login"],
         criado_em=row["criado_em"],
+        email=row["email"] if "email" in row.keys() else "",
     )
 
 
@@ -198,6 +202,10 @@ class Autenticacao:
         arquivo.parent.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
             db.executescript(_SCHEMA)
+            # Bancos criados antes do campo de e-mail.
+            colunas = {r[1] for r in db.execute("PRAGMA table_info(usuarios)")}
+            if "email" not in colunas:
+                db.execute("ALTER TABLE usuarios ADD COLUMN email TEXT NOT NULL DEFAULT ''")
         self.limite = LimiteTentativas()
 
     @contextmanager
@@ -220,6 +228,16 @@ class Autenticacao:
         return db.execute("SELECT COUNT(*) FROM usuarios WHERE perfil='admin' AND ativo=1").fetchone()[0]
 
     @staticmethod
+    def email_de(email: str | None, usuario: str = "") -> str:
+        """E-mail informado ou, em branco, o proprio login quando ele e um e-mail."""
+        email = (email or "").strip()
+        if not email and EMAIL_RE.match(usuario or ""):
+            email = usuario
+        if email and not EMAIL_RE.match(email):
+            raise ErroAuth(f"E-mail invalido: {email}")
+        return email
+
+    @staticmethod
     def _problema_cadastro(usuario: str, nome: str, perfil: str) -> str | None:
         if not USUARIO_RE.match(usuario):
             return "Usuario deve ter 3 a 60 caracteres: letras, numeros, ponto, hifen, _ ou @."
@@ -232,21 +250,23 @@ class Autenticacao:
         return None
 
     def criar_usuario(
-        self, usuario: str, nome: str, perfil: str, senha: str | None = None, trocar_senha: bool = True
+        self, usuario: str, nome: str, perfil: str, senha: str | None = None, trocar_senha: bool = True,
+        email: str = "",
     ) -> tuple[Usuario, str]:
         usuario = usuario.strip()
         nome = nome.strip()
         problema = self._problema_cadastro(usuario, nome, perfil)
         if problema:
             raise ErroAuth(problema)
+        email = self.email_de(email, usuario)
         senha = senha or senha_temporaria()
         validar_senha(senha)
         with self._db() as db:
             try:
                 cur = db.execute(
-                    "INSERT INTO usuarios (usuario, nome, senha_hash, perfil, trocar_senha, criado_em)"
-                    " VALUES (?, ?, ?, ?, ?, ?)",
-                    (usuario, nome, gerar_hash(senha), perfil, int(trocar_senha), time.time()),
+                    "INSERT INTO usuarios (usuario, nome, senha_hash, perfil, trocar_senha, criado_em, email)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (usuario, nome, gerar_hash(senha), perfil, int(trocar_senha), time.time(), email),
                 )
             except sqlite3.IntegrityError as exc:
                 raise ErroAuth(f"O usuario '{usuario}' ja existe.") from exc
@@ -267,7 +287,7 @@ class Autenticacao:
         return [{**vars(u), "solucoes": acessos.get(u.id, [])} for u in usuarios]
 
     def atualizar(self, uid: int, *, nome: str | None = None, perfil: str | None = None,
-                  ativo: bool | None = None, autor: Usuario | None = None) -> Usuario:
+                  ativo: bool | None = None, autor: Usuario | None = None, email: str | None = None) -> Usuario:
         with self._db() as db:
             row = db.execute("SELECT * FROM usuarios WHERE id = ?", (uid,)).fetchone()
             if row is None:
@@ -286,9 +306,10 @@ class Autenticacao:
             novo_nome = atual.nome if nome is None else nome.strip()
             if not novo_nome:
                 raise ErroAuth("Informe o nome.")
+            novo_email = atual.email if email is None else self.email_de(email, atual.usuario)
             db.execute(
-                "UPDATE usuarios SET nome = ?, perfil = ?, ativo = ? WHERE id = ?",
-                (novo_nome, novo_perfil, int(novo_ativo), uid),
+                "UPDATE usuarios SET nome = ?, perfil = ?, ativo = ?, email = ? WHERE id = ?",
+                (novo_nome, novo_perfil, int(novo_ativo), novo_email, uid),
             )
             if not novo_ativo:
                 db.execute("DELETE FROM sessoes WHERE usuario_id = ?", (uid,))
@@ -318,6 +339,7 @@ class Autenticacao:
             "nome": " ".join(str(i.get("nome") or "").split()),
             "perfil": _PERFIL_TEXTO.get(str(i.get("perfil") or "").strip().lower(),
                                         str(i.get("perfil") or "").strip().lower()),
+            "email": str(i.get("email") or "").strip(),
         } for i in itens]
         problemas = self.validar_lote(limpos)
         if problemas:
@@ -334,9 +356,10 @@ class Autenticacao:
             for item, senha, hash_ in preparados:
                 try:
                     cur = db.execute(
-                        "INSERT INTO usuarios (usuario, nome, senha_hash, perfil, trocar_senha, criado_em)"
-                        " VALUES (?, ?, ?, ?, 1, ?)",
-                        (item["usuario"], item["nome"], hash_, item["perfil"], agora),
+                        "INSERT INTO usuarios (usuario, nome, senha_hash, perfil, trocar_senha, criado_em, email)"
+                        " VALUES (?, ?, ?, ?, 1, ?, ?)",
+                        (item["usuario"], item["nome"], hash_, item["perfil"], agora,
+                         self.email_de(item.get("email"), item["usuario"])),
                     )
                 except sqlite3.IntegrityError as exc:  # criado por outra pessoa no meio do caminho
                     db.rollback()
@@ -357,6 +380,11 @@ class Autenticacao:
         for n, item in enumerate(itens, start=1):
             usuario = item["usuario"]
             erro = self._problema_cadastro(usuario, item["nome"], item["perfil"])
+            if not erro:
+                try:
+                    self.email_de(item.get("email"), usuario)
+                except ErroAuth as exc:
+                    erro = str(exc)
             chave = usuario.lower()
             if not erro and chave in existentes:
                 erro = "Ja existe um usuario com este login."

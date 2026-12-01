@@ -301,19 +301,29 @@ use `http://<ip>:9101` como endereço público. As portas internas (8101 em dian
 Em **Usuários → Importar em lote**, cole uma pessoa por linha (ou abra um `.csv`):
 
 ```
-login;nome;perfil
-maria.silva;Maria Silva
+login;nome;perfil;email
+maria.silva;Maria Silva;;maria.silva@empresa.com.br
 10452;Ana Paula Lima;usuario
-joao.souza;João Souza;administrador
+joao.souza;João Souza;administrador;joao.souza@empresa.com.br
 ```
 
 - O separador pode ser `;`, `,` ou tabulação (colar direto do Excel). A linha de cabeçalho é opcional.
 - O perfil é opcional (padrão: usuário). Marque os sistemas que todos os importados recebem.
+- O e-mail é opcional; em branco, o login é usado quando ele é um e-mail.
 - A prévia aponta login inválido, repetido ou já cadastrado. **Ou cria todos, ou nenhum.**
 - No fim, baixe a planilha com as senhas temporárias: elas não aparecem de novo. Entregue
   cada senha só à pessoa dona do login e apague o arquivo depois. No primeiro acesso cada um
   cria a própria senha.
 - Máximo de 500 pessoas por vez.
+
+## Enviar o acesso por e-mail
+
+Ao criar um usuário (um a um ou em lote), marque **Enviar login e senha por e-mail**: quem tem
+e-mail no cadastro recebe o endereço do portal, o login e a senha temporária. O envio usa o
+servidor de e-mail configurado em **Alertas → E-mail** (sem ele, a opção fica desligada). A conta
+é criada mesmo se o envio falhar; o resultado de cada pessoa aparece no final e a senha continua
+na tela para entregar à mão. Como a senha temporária vale só até o primeiro acesso, o e-mail
+deixa de servir depois que a pessoa cria a própria senha.
 
 ## Segurança
 

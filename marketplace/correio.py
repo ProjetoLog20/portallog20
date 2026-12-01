@@ -47,20 +47,71 @@ def testar(smtp: dict) -> str:
     return f"Conexão com {smtp['servidor']}:{porta} OK" + (" e usuário/senha aceitos." if smtp.get("usuario") else " (sem usuário).")
 
 
-def enviar(smtp: dict, para: list[str], assunto: str, texto: str) -> None:
-    if not para:
-        raise ErroCorreio("Nenhum destinatário informado.")
-    if not smtp.get("remetente"):
-        raise ErroCorreio("O e-mail do remetente não está configurado.")
+def _mensagem(smtp: dict, para: list[str], assunto: str, texto: str) -> EmailMessage:
     msg = EmailMessage()
     msg["Subject"] = assunto
     msg["From"] = formataddr((smtp.get("nome") or "Portal LOG20", smtp["remetente"]))
     msg["To"] = ", ".join(para)
     msg["Message-ID"] = make_msgid(domain=smtp["remetente"].rsplit("@", 1)[-1])
     msg.set_content(texto)
+    return msg
+
+
+def enviar(smtp: dict, para: list[str], assunto: str, texto: str) -> None:
+    if not para:
+        raise ErroCorreio("Nenhum destinatário informado.")
+    if not smtp.get("remetente"):
+        raise ErroCorreio("O e-mail do remetente não está configurado.")
+    msg = _mensagem(smtp, para, assunto, texto)
     con = _conectar(smtp)
     try:
         with con:
             con.send_message(msg)
     except (OSError, smtplib.SMTPException) as exc:
         raise ErroCorreio(f"O servidor de e-mail não aceitou a mensagem: {exc}") from None
+
+
+def enviar_varios(smtp: dict, mensagens: list[tuple[str, str, str]]) -> list[str]:
+    """Envia varias mensagens (para, assunto, texto) por uma conexao so.
+
+    Devolve o erro de cada uma, na mesma ordem ("" = enviada). Se a conexao cair no meio, tenta
+    conectar de novo uma vez antes de marcar as restantes como nao enviadas."""
+    if not smtp.get("remetente"):
+        raise ErroCorreio("O e-mail do remetente não está configurado.")
+    erros = [""] * len(mensagens)
+    con = None
+    try:
+        for i, (para, assunto, texto) in enumerate(mensagens):
+            msg = _mensagem(smtp, [para], assunto, texto)
+            for tentativa in (1, 2):
+                try:
+                    if con is None:
+                        con = _conectar(smtp)
+                    con.send_message(msg)
+                    erros[i] = ""
+                    break
+                except smtplib.SMTPRecipientsRefused:
+                    erros[i] = f"O servidor de e-mail recusou o endereço {para}."
+                    break
+                except ErroCorreio as exc:  # nao conectou (servidor fora, senha recusada...)
+                    con = None
+                    if tentativa == 2:
+                        # Sem conexao, as restantes tambem nao vao: para de tentar.
+                        for j in range(i, len(mensagens)):
+                            erros[j] = str(exc)
+                        return erros
+                except (OSError, smtplib.SMTPException) as exc:
+                    erros[i] = f"O servidor de e-mail não aceitou a mensagem: {exc}"
+                    try:
+                        if con is not None:
+                            con.close()
+                    except (OSError, smtplib.SMTPException):
+                        pass
+                    con = None
+    finally:
+        if con is not None:
+            try:
+                con.quit()
+            except (OSError, smtplib.SMTPException):
+                pass
+    return erros
