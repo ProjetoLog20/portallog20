@@ -414,8 +414,25 @@ def api_listar(_: Usuario = Depends(exigir_admin)) -> dict:
     return {
         "solucoes": [_resumo(s, docker_ok) for s in ger().solucoes.values()],
         "erros_catalogo": _estado["erros"],
+        "locais_com_erro": _locais_com_erro(),
         "proxy": _estado.get("proxy"),
     }
+
+
+def _locais_com_erro() -> list[dict]:
+    """Solucoes criadas pelo assistente que o catalogo recusou: nao aparecem na lista, mas precisam
+    poder ser removidas pela tela (manifesto, container que tenha ficado e imagem)."""
+    pasta = CFG.pasta_solucoes_locais
+    if not pasta.is_dir():
+        return []
+    itens = []
+    for manifesto in sorted(pasta.glob("*/solucao.toml")):
+        sid = manifesto.parent.name
+        if sid in ger().solucoes or not assistente.ID_RE.match(sid):
+            continue
+        marcas = (f"{os.sep}{sid}{os.sep}solucao.toml", f"/{sid}/solucao.toml")
+        itens.append({"id": sid, "erros": [e for e in _estado["erros"] if any(m in e for m in marcas)]})
+    return itens
 
 
 @app.post("/api/catalogo/recarregar")
@@ -887,19 +904,46 @@ def api_arquivos_locais(sid: str, _: Usuario = Depends(exigir_admin)) -> dict:
 
 @app.delete("/api/solucoes/{sid}/local")
 def api_remover_local(sid: str, autor: Usuario = Depends(exigir_admin)) -> dict:
-    """Tira do catalogo uma solucao criada pelo assistente (o container e os dados precisam ser removidos antes)."""
+    """Tira do catalogo uma solucao criada pelo assistente, de uma vez: containers (o dela, o do
+    comando antes de iniciar e os do Supabase), imagem (se nenhuma outra solucao usa) e manifesto.
+    Funciona tambem com a solucao recusada pelo catalogo ou com a instalacao que falhou no meio.
+    Volumes e o banco no PostgreSQL do servidor ficam (os dados nao sao apagados)."""
     sol = ger().solucoes.get(sid)
     if sol is not None and not sol.local:
         raise HTTPException(400, "Esta solução vem do repositório do portal. Remova o manifesto pelo Git.")
-    if sol is not None and docker_cli.status().ok and docker_cli.container_inspect(sol.container):
-        raise HTTPException(409, "Remova o container antes (Parar e depois Remover container).")
+    if not assistente.ID_RE.match(sid) or not (CFG.pasta_solucoes_locais / sid).is_dir():
+        raise HTTPException(404, "Esta solução não foi criada pelo assistente neste servidor.")
+    tarefa = ger().tarefas.get(sid)
+    if tarefa and tarefa.estado == "executando":
+        raise HTTPException(409, f"Aguarde a operação em andamento nesta solução ({tarefa.acao}).")
+    avisos = []
+    st = docker_cli.status()
+    if st.ok:
+        for nome in (f"log20-{sid}", f"log20-{sid}-antes"):
+            try:
+                docker_cli.remove(nome)
+            except docker_cli.DockerError as exc:
+                raise HTTPException(500, f"Não foi possível remover o container {nome}: {exc}") from exc
+        if sol is not None and sol.supabase:
+            try:
+                sb.remover_containers(sid, lambda _linha: None)
+            except Exception as exc:  # noqa: BLE001 - segue removendo; o aviso diz o que ficou
+                avisos.append(f"Containers do Supabase: {exc}")
+        # Recusada pelo catalogo: o manifesto nao e lido, entao tenta o nome padrao da imagem.
+        imagem = sol.imagem if sol is not None else f"log20/{sid}:local"
+        if imagem and not any(s.imagem == imagem for s in ger().solucoes.values() if s.id != sid):
+            if not docker_cli.remove_image(imagem):
+                avisos.append(f"A imagem {imagem} não foi apagada (use 'docker image rm {imagem}' no servidor).")
+    else:
+        avisos.append(f"Docker indisponível: se ficou algum container log20-{sid}, remova-o depois no servidor.")
     try:
         assistente.remover(CFG, sid)
     except assistente.ErroAssistente as exc:
         raise HTTPException(404, str(exc)) from exc
+    ger().tarefas.pop(sid, None)
     _carregar()
     AUTH.registrar(autor, "Removeu solução criada pelo assistente", sid)
-    return {"ok": True}
+    return {"ok": True, "avisos": avisos}
 
 
 # ---------------- administracao: usuarios ----------------
@@ -1173,7 +1217,7 @@ def api_backups(_: Usuario = Depends(exigir_admin)) -> dict:
     solucoes = []
     for sol in sorted(ger().solucoes.values(), key=lambda s: s.nome.lower()):
         solucoes.append({"id": sol.id, "nome": sol.nome, "banco": bool(sol.banco), "volumes": list(sol.volumes),
-                         "externo": sol.backup_externo, "supabase": bool(sol.supabase),
+                         "externo": sol.backup_externo, "supabase": bool(sol.supabase), "local": sol.local,
                          "manifesto_inclui": sol.backup_incluir})
     return {
         "pasta": str(BACKUPS.pasta),

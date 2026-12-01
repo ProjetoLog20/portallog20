@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 from dataclasses import dataclass
@@ -94,8 +95,12 @@ def container_inspect(name: str) -> dict | None:
     return data[0] if data else None
 
 
-def stream(args: list[str], on_line: Callable[[str], None], env: dict[str, str] | None = None) -> int:
-    """Executa um comando longo (ex.: build) repassando cada linha de saida."""
+def stream(args: list[str], on_line: Callable[[str], None], env: dict[str, str] | None = None,
+           timeout: float | None = None) -> int:
+    """Executa um comando longo (ex.: build) repassando cada linha de saida.
+
+    Passado o `timeout` (segundos), o processo e encerrado: a operacao falha em vez de deixar a
+    solucao "ocupada" para sempre, sem nenhum botao na tela."""
     full_env = os.environ.copy()
     if env:
         full_env.update(env)
@@ -107,11 +112,41 @@ def stream(args: list[str], on_line: Callable[[str], None], env: dict[str, str] 
         encoding="utf-8",
         errors="replace",
         env=full_env,
+        # Grupo proprio: no tempo esgotado, encerra o comando e o que ele tiver aberto.
+        start_new_session=bool(timeout) and os.name == "posix",
     )
     assert proc.stdout is not None
-    for line in proc.stdout:
-        on_line(line.rstrip("\n"))
-    return proc.wait()
+    esgotado = threading.Event()
+
+    def encerrar() -> None:
+        esgotado.set()
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+
+    vigia = threading.Timer(timeout, encerrar) if timeout else None
+    if vigia:
+        vigia.daemon = True
+        vigia.start()
+    try:
+        for line in proc.stdout:
+            on_line(line.rstrip("\n"))
+        codigo = proc.wait()
+    finally:
+        if vigia:
+            vigia.cancel()
+    if esgotado.is_set():
+        raise DockerError(f"Tempo esgotado ({int(timeout // 60)} min): a operação foi interrompida.")
+    return codigo
+
+
+# Uma construcao travada (ex.: instalacao de pacotes esperando a rede) deixaria a solucao "ocupada"
+# para sempre. Passado este tempo, o build e interrompido e a operacao falha com aviso.
+TEMPO_MAX_BUILD = 60 * 60
 
 
 def build(context: Path, dockerfile: Path, image: str, on_line: Callable[[str], None],
@@ -126,6 +161,7 @@ def build(context: Path, dockerfile: Path, image: str, on_line: Callable[[str], 
         ["build", "--progress=plain", "-t", image, "-f", str(dockerfile), *extras, str(context)],
         on_line,
         env={"DOCKER_BUILDKIT": "1", **(build_args or {})},
+        timeout=TEMPO_MAX_BUILD,
     )
     if code != 0:
         raise DockerError(f"docker build terminou com codigo {code}")
@@ -230,6 +266,13 @@ def run_once(
 
 def stop(name: str, timeout: int = 30) -> None:
     _check(_run(["stop", "-t", str(timeout), name], timeout=timeout + 30), "Falha ao parar o container")
+
+
+def remove_image(image: str) -> bool:
+    """Apaga a imagem (sem forcar). False se nao deu (ex.: usada por outro container); sem imagem = True."""
+    if not image_exists(image):
+        return True
+    return _run(["image", "rm", image], timeout=120).returncode == 0
 
 
 def remove(name: str) -> None:

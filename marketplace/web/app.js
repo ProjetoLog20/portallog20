@@ -23,7 +23,9 @@ const ACOES_POR_ESTADO = {
   parado: [["iniciar", "Iniciar", "primario"], ["reconstruir", "Atualizar e iniciar"], ["remover", "Remover container", "perigo"]],
   rodando: [["abrir", "Abrir", "primario"], ["iniciar", "Reiniciar"], ["parar", "Parar"], ["reconstruir", "Atualizar"]],
   iniciando: [["abrir", "Abrir"], ["parar", "Parar"]],
-  com_problema: [["iniciar", "Reiniciar", "primario"], ["parar", "Parar"], ["reconstruir", "Atualizar e iniciar"]],
+  // Inclui "Remover container": uma instalação que falhou deixa o container parado com erro (ou
+  // reiniciando em loop) e, sem ele, não havia como chegar a "Remover do catálogo" pela tela.
+  com_problema: [["iniciar", "Reiniciar", "primario"], ["parar", "Parar"], ["reconstruir", "Atualizar e iniciar"], ["remover", "Remover container", "perigo"]],
   ocupado: [],
   indisponivel: [],
 };
@@ -514,6 +516,12 @@ async function atualizarSolucoes() {
   if (dados.erros_catalogo.length) {
     erros.append(h("div", { class: "aviso" }, "Alguns manifestos não puderam ser lidos:",
       h("ul", {}, dados.erros_catalogo.map((m) => h("li", {}, m)))));
+  }
+  for (const item of dados.locais_com_erro || []) {
+    // Criada pelo assistente e recusada pelo catálogo: não aparece na grade, então o botão fica aqui.
+    erros.append(h("div", { class: "aviso" },
+      h("p", {}, h("strong", {}, item.id), ": solução criada pelo assistente que o catálogo não aceitou. Corrija pelo terminal ou remova."),
+      h("button", { type: "button", class: "botao pequeno perigo", onclick: () => removerLocal({ id: item.id, nome: item.id }, true) }, "Remover do catálogo")));
   }
 
   const contagem = Object.fromEntries(Object.entries(GRUPOS_ESTADO).map(([k, g]) =>
@@ -2015,16 +2023,17 @@ function baixarArquivosLocais(id) {
   setTimeout(() => a.remove(), 1000);
 }
 
-async function removerLocal(sol) {
+async function removerLocal(sol, naGrade = false) {
   if (!(await confirmar({
     titulo: `Remover ${sol.nome} do catálogo?`,
-    texto: "O manifesto criado automaticamente é apagado deste servidor. Antes, pare e remova o container. Os volumes e o banco da solução não são apagados.",
+    texto: "Apaga deste servidor o container da solução (mesmo rodando ou com erro), a imagem construída e o manifesto criado pelo assistente. Os volumes e o banco da solução não são apagados.",
     botao: "Remover do catálogo", perigo: true,
   }))) return;
   try {
-    await api(`/api/solucoes/${sol.id}/local`, { method: "DELETE" });
-    toast(`${sol.nome} removida do catálogo.`);
-    location.hash = "#/admin/solucoes";
+    const r = await api(`/api/solucoes/${sol.id}/local`, { method: "DELETE" });
+    toast([`${sol.nome} removida do catálogo.`, ...(r.avisos || [])].join(" "), r.avisos?.length ? "erro" : undefined);
+    if (naGrade) telaSolucoes();
+    else location.hash = "#/admin/solucoes";
   } catch (e) { toast(e.message, "erro"); }
 }
 
@@ -2199,10 +2208,12 @@ function formularioSolucao(v, { modo, aoSalvar }) {
     ? ` Juntamente irão os arquivos auxiliares ${Object.keys(arquivos).join(", ")}.` : "");
   pintarNota();
   const tabela = tabelaConfiguracoes(v.configuracoes || [], v.usar_banco ? v.banco : null);
-  const usarBanco = v.banco ? h("label", { class: "campo-check" },
+  const caixaBanco = () => h("label", { class: "campo-check" },
     h("input", { type: "checkbox", id: "ns-banco", checked: v.usar_banco }),
     h("span", {}, h("strong", {}, "Usar o banco PostgreSQL do servidor"),
-      h("small", {}, ` O projeto lê ${Object.keys(v.banco).join(", ")}: o portal cria um banco só para ele e preenche a conexão.`))) : null;
+      h("small", {}, ` O projeto lê ${Object.keys(v.banco).join(", ")}: o portal cria um banco só para ele e preenche a conexão.`)));
+  // Fica sempre no formulário: "Analisar novamente" pode descobrir o banco depois de criada a solução.
+  const usarBanco = h("div", {}, v.banco ? caixaBanco() : null);
 
   const sbv = v.supabase || {};
   const campoSb = (campo, rotulo, ajuda) => h("div", { class: "campo" },
@@ -2304,7 +2315,16 @@ function formularioSolucao(v, { modo, aoSalvar }) {
     const sem = tabela.semConstrucao();
     const paraConstrucao = an.configuracoes.filter((c) => c.construcao && atuais.has(c.nome) && sem.has(c.nome)).map((c) => c.nome);
     const siteEstatico = an.tecnologia === "spa" && !form.querySelector("#ns-construcao")?.checked;
-    return { novas, dockerNovo, paraConstrucao, siteEstatico,
+    // Banco do servidor que a solução ainda não usa (ex.: variáveis POSTGRES_* reconhecidas agora).
+    const bancoNovo = !v.banco && an.banco && !v.supabase ? Object.keys(an.banco) : null;
+    return { novas, dockerNovo, paraConstrucao, siteEstatico, bancoNovo,
+      usarBanco: () => {
+        v.banco = { ...an.banco };
+        v.usar_banco = true;
+        usarBanco.replaceChildren(caixaBanco());
+        const atuais = tabela.nomes();
+        for (const c of an.configuracoes) if (v.banco[c.nome] && !atuais.has(c.nome)) tabela.adicionar(c);
+      },
       marcarConstrucao: () => tabela.marcarConstrucao(paraConstrucao),
       marcarSiteEstatico: () => { form.querySelector("#ns-construcao").checked = true; },
       adicionar: (c) => tabela.adicionar(c),
@@ -2394,6 +2414,13 @@ function pintarReanalise(alvo, an, ap) {
       h("h3", {}, "Configurações lidas na construção"),
       h("p", { class: "nota" }, `${ap.paraConstrucao.join(", ")}: o código lê na hora de criar a solução, então o valor só chega ao sistema pelo build.`),
       h("button", { type: "button", class: "botao pequeno", onclick: (ev) => { ap.marcarConstrucao(); ev.currentTarget.disabled = true; toast("Marcadas. Salve e depois clique em Atualizar."); } }, "Marcar para a construção")));
+  }
+  if (ap.bancoNovo) {
+    itens.push(h("div", { class: "bloco" },
+      h("h3", {}, "O sistema pode usar o banco do servidor"),
+      h("p", { class: "nota" }, `O código lê ${ap.bancoNovo.join(", ")}. Com o banco do servidor, o portal cria um banco só para este sistema, preenche a conexão sozinho, inclui o banco nos backups e permite importar um arquivo de banco (Backups → Importar).`),
+      h("p", { class: "nota" }, "Se esses campos já foram preenchidos à mão em Configurações, o portal os mantém. Depois de salvar, use \"Usar o banco do servidor\" em Configurações para trocar e inicie a solução de novo."),
+      h("button", { type: "button", class: "botao pequeno", onclick: (ev) => { ap.usarBanco(); ev.currentTarget.disabled = true; toast("Banco do servidor marcado no formulário. Salve para aplicar."); } }, "Usar o banco do servidor")));
   }
   if (ap.dockerNovo) {
     itens.push(h("div", { class: "bloco" },
@@ -2843,10 +2870,23 @@ function pintarImportacoes(destacar) {
     ...d.importacoes.map((imp) => cartaoImportacao(imp, imp.id === destacar)));
 }
 
+/** Soluções que não recebem um arquivo de banco e o que fazer em cada caso. */
+function motivosForaDaImportacao(lista) {
+  if (!lista.length) return null;
+  const motivo = (s) => s.supabase
+    ? "usa um Supabase próprio. Para trazer os dados, use Soluções → a solução → Visão geral → \"Importar dados de outra base\"."
+    : "não usa o banco do servidor. Em Soluções → a solução → Editar, clique em \"Analisar novamente\" e em \"Usar o banco do servidor\" (quando o código lê a conexão em variáveis), salve e inicie a solução.";
+  return h("details", { class: "como-gerar" },
+    h("summary", {}, `Por que ${lista.length === 1 ? `${lista[0].nome} não aparece` : "algumas soluções não aparecem"}?`),
+    h("p", { class: "nota" }, "O arquivo de banco só pode ser importado em soluções que usam o banco do servidor, criado e guardado pelo portal."),
+    h("ul", {}, lista.map((s) => h("li", {}, h("strong", {}, s.nome), ` ${motivo(s)}`))));
+}
+
 function cartaoImportacao(imp, destacado) {
   const d = estadoBackups.dados;
   const banco = imp.tipo === "banco";
   const opcoes = d.solucoes.filter((s) => (banco ? s.banco : s.volumes.length));
+  const foraDaLista = banco ? motivosForaDaImportacao(d.solucoes.filter((s) => !s.banco && (s.local || s.supabase))) : null;
   const detalhe = banco
     ? [imp.formato === "sql" ? "Banco de dados (SQL)" : "Banco de dados (.dump)", plural(imp.tabelas, "tabela", "tabelas"),
        imp.linhas_dados != null ? `${imp.linhas_dados.toLocaleString("pt-BR")} linhas de dados` : null,
@@ -2860,7 +2900,8 @@ function cartaoImportacao(imp, destacado) {
     return h("section", { class: "painel importacao" },
       h("div", { class: "linha-titulo" }, h("h3", {}, imp.arquivo), descartar),
       h("p", { class: "nota" }, detalhe),
-      h("p", { class: "texto-erro" }, banco ? "Nenhuma solução usa o banco do servidor." : "Nenhuma solução tem pasta de dados."));
+      h("p", { class: "texto-erro" }, banco ? "Nenhuma solução usa o banco do servidor." : "Nenhuma solução tem pasta de dados."),
+      foraDaLista);
   }
   const sel = h("select", { name: "solucao" }, opcoes.map((s) => h("option", { value: s.id }, s.nome)));
   const pasta = h("select", { name: "chave" });
@@ -2883,6 +2924,7 @@ function cartaoImportacao(imp, destacado) {
   const form = h("form", { class: "config" },
     imp.avisos.length ? h("ul", { class: "avisos-lista" }, imp.avisos.map((a) => h("li", { class: "aviso-item atencao" }, h("p", {}, a)))) : null,
     h("div", { class: "form-grade" }, h("div", { class: "campo" }, h("label", {}, "Solução"), sel), campoPasta),
+    foraDaLista,
     h("p", { class: "nota" }, banco
       ? "O banco atual da solução é substituído pelo do arquivo. Antes, o portal faz um backup de segurança. A importação vai primeiro para um banco temporário e só ocorre a substituição se tudo der certo. A solução é parada e, se estava no ar, volta automaticamente."
       : "Antes, o portal faz um backup de segurança da solução. A solução é parada e, se estava no ar, volta automaticamente."),

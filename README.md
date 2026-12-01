@@ -599,7 +599,9 @@ um `.zip` / `.tar.gz` com arquivos. O portal confere o arquivo antes (recusa os 
 usuários, os incompletos, `.zip` com caminhos para fora da pasta e `.dump` de uma versão mais nova
 do PostgreSQL, que não abre no servidor; nesse caso, gere em SQL puro). Linhas de dono e
 permissões da máquina de origem são ignoradas: tudo fica do usuário da solução. Depois você
-escolhe a solução (e a pasta, para arquivos) e confirma; o caminho é o mesmo da restauração
+escolhe a solução (e a pasta, para arquivos) e confirma. Um arquivo de banco só vai para soluções
+com o banco do servidor (`[banco]`); o cartão explica por que as outras não aparecem e o que fazer
+(as com Supabase usam **Importar dados de outra base**); o caminho é o mesmo da restauração
 (backup de segurança, banco temporário, troca só se der certo). O arquivo enviado é apagado
 depois de usado, ou em 7 dias. Limite: `PORTAL_IMPORTACAO_MAX_GB` (padrão 10).
 
@@ -642,7 +644,10 @@ executado nessa etapa) e mostra:
   endereço (`BASE_URL`, `SITE_URL`…) recebem o endereço público. Dá para desmarcar ou adicionar
   linhas;
 - um **Dockerfile sugerido** (quando o projeto não tem), a porta, a rota de saúde, os volumes e
-  se dá para usar o banco do servidor. Tudo editável antes de criar.
+  se dá para usar o banco do servidor: a conexão numa variável só (`DATABASE_URL`) ou em
+  variáveis separadas de PostgreSQL (`POSTGRES_HOST`/`POSTGRES_DB`/`POSTGRES_USER`…, `DB_HOST`/
+  `DB_NAME`…, `PGHOST`…; as de teste, como `POSTGRES_TEST_DB`, ficam de fora). Tudo editável antes
+  de criar.
 
 Ao clicar em **Criar solução**, o manifesto e o Dockerfile ficam em
 `dados/solucoes-locais/<id>/`, **só neste servidor** e fora do Git: o repositório de quem
@@ -653,9 +658,18 @@ Na ficha da solução:
 - **Editar** reabre o mesmo formulário (o identificador não muda). Mudanças nas configurações e
   portas valem no próximo **Reiniciar**; se o Dockerfile mudar, use **Atualizar**. Na edição,
   **Analisar de novo** lê o código mais recente do branch e mostra o que mudou: variáveis novas
-  (para adicionar com um clique) e se o Dockerfile sugerido ficou diferente do guardado.
+  (para adicionar com um clique), se o Dockerfile sugerido ficou diferente do guardado e se o
+  sistema pode passar a usar o banco do servidor. Neste caso, depois de salvar, use **Usar o banco
+  do servidor** em Configurações (se os campos do banco já foram preenchidos à mão) e inicie a
+  solução: o portal cria o banco, e ele passa a entrar nos backups e na aba **Importar arquivo**.
 - **Baixar arquivos (.zip)** entrega a pasta `solucoes/<id>/` pronta: descompacte na raiz do
   repositório do portal, faça o commit, e depois **Remover do catálogo** a cópia local.
+- **Remover do catálogo** apaga de uma vez o container (mesmo rodando, parado com erro ou
+  reiniciando em loop), o do comando antes de iniciar, os do Supabase, a imagem (se nenhuma
+  outra solução usa) e o manifesto. Volumes e banco ficam. Serve também para uma importação que
+  falhou no meio. Se o catálogo recusou o manifesto, a solução não aparece na grade: o botão fica
+  no aviso no topo de **Soluções**. Uma construção que passa de 60 minutos é interrompida (a
+  solução não fica "ocupada" para sempre).
 
 ## Publicar uma nova solução (pelo Git)
 
