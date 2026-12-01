@@ -6,6 +6,10 @@ import contextlib
 import html
 import os
 import re
+import secrets
+import threading
+import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
@@ -40,7 +44,7 @@ app = FastAPI(
 )
 app.mount("/static", StaticFiles(directory=PASTA_WEB), name="static")
 
-AUTH = Autenticacao(CFG.pasta_dados / "portal.db", sessao_horas=CFG.sessao_horas)
+AUTH = Autenticacao(CFG.pasta_dados / "portal.db", sessao_horas=CFG.sessao_horas, senha_temporaria_dias=CFG.senha_temporaria_dias)
 _estado: dict = {}
 
 
@@ -988,37 +992,87 @@ def _smtp_portal() -> dict | None:
 
 def _mensagem_acesso(u: Usuario, senha: str) -> tuple[str, str]:
     portal = CFG.url_publica or CFG.url_base
+    validade = (f"Essa senha temporária vale até {datetime.fromtimestamp(u.senha_temp_ate).strftime('%d/%m/%Y')}.\n"
+                if u.senha_temp_ate else "")
     return "Seu acesso ao Portal de Soluções LOG20", (
         f"Olá, {u.nome}.\n\n"
         "Sua conta no Portal de Soluções LOG20 foi criada.\n\n"
         f"Endereço: {portal}\n"
         f"Login: {u.usuario}\n"
         f"Senha temporária: {senha}\n\n"
-        "Ao acessar pela primeira vez, você precisará criar a sua própria senha.\n")
+        "Ao acessar pela primeira vez, você precisará criar a sua própria senha.\n" + validade)
 
 
-def _enviar_acessos(criados: list[tuple[Usuario, str]], autor: Usuario) -> dict[int, dict]:
-    """Envia login e senha temporaria para quem tem e-mail. {id: {"para", "enviado", "erro"}}."""
+def _enviar_acessos(criados: list[tuple[Usuario, str]], autor: Usuario, resultado: dict | None = None,
+                    intervalo: float = 0.0) -> dict[int, dict]:
+    """Envia login e senha temporaria para quem tem e-mail. {id: {"para", "enviado", "pendente", "erro"}}.
+
+    `resultado` (opcional) e atualizado a cada mensagem: e o que a tela consulta no envio em lote."""
     com_email = [(u, s) for u, s in criados if u.email]
-    resultado = {u.id: {"para": "", "enviado": False, "erro": "Sem e-mail no cadastro."} for u, _ in criados}
+    if resultado is None:
+        resultado = _resultado_inicial(criados)
     if not com_email:
         return resultado
     smtp = _smtp_portal()
     if smtp is None:
         for u, _ in com_email:
-            resultado[u.id] = {"para": u.email, "enviado": False,
+            resultado[u.id] = {"para": u.email, "enviado": False, "pendente": False,
                                "erro": "O servidor de e-mail não está configurado (Alertas → E-mail)."}
         return resultado
+
+    def anotar(i: int, erro: str) -> None:
+        u = com_email[i][0]
+        resultado[u.id] = {"para": u.email, "enviado": not erro, "pendente": False, "erro": erro}
+
+    mensagens = [(u.email, *_mensagem_acesso(u, s)) for u, s in com_email]
     try:
-        erros = correio.enviar_varios(smtp, [(u.email, *_mensagem_acesso(u, s)) for u, s in com_email])
+        correio.enviar_varios(smtp, mensagens, intervalo=intervalo, progresso=anotar)
     except correio.ErroCorreio as exc:
-        erros = [str(exc)] * len(com_email)
-    for (u, _), erro in zip(com_email, erros):
-        resultado[u.id] = {"para": u.email, "enviado": not erro, "erro": erro}
-    enviados = [u.usuario for (u, _), erro in zip(com_email, erros) if not erro]
+        for i in range(len(com_email)):
+            anotar(i, str(exc))
+    except Exception as exc:  # noqa: BLE001 - nada fica "pendente" para sempre
+        for i, (u, _) in enumerate(com_email):
+            if resultado[u.id].get("pendente"):
+                anotar(i, f"Falha inesperada no envio: {exc}")
+    del mensagens  # as senhas nao ficam guardadas
+    enviados = [u.usuario for u, _ in com_email if resultado[u.id].get("enviado")]
     if enviados:
-        AUTH.registrar(autor, "Enviou o acesso por e-mail", _lista_curta(enviados))
+        AUTH.registrar(autor, "Enviou o acesso por e-mail", f"{len(enviados)}: {_lista_curta(enviados)}")
     return resultado
+
+
+def _resultado_inicial(criados: list[tuple[Usuario, str]]) -> dict[int, dict]:
+    return {u.id: ({"para": u.email, "enviado": False, "pendente": True, "erro": ""} if u.email
+                   else {"para": "", "enviado": False, "pendente": False, "erro": "Sem e-mail no cadastro."})
+            for u, _ in criados}
+
+
+# Envios em lote em andamento: rodam em segundo plano, espacados (limite do provedor), e a tela
+# acompanha por /api/usuarios/envios/<id>. Ficam so na memoria e somem 1 dia depois de terminar.
+ENVIOS: dict[str, dict] = {}
+_ENVIOS_TRAVA = threading.Lock()
+
+
+def _iniciar_envio(criados: list[tuple[Usuario, str]], autor: Usuario) -> tuple[str | None, dict]:
+    resultado = _resultado_inicial(criados)
+    total = sum(1 for u, _ in criados if u.email)
+    if not total:
+        return None, resultado
+    envio_id = secrets.token_urlsafe(12)
+    estado = {"resultado": resultado, "total": total, "terminado": False, "fim": None, "autor": autor.id}
+    with _ENVIOS_TRAVA:
+        for k in [k for k, e in ENVIOS.items() if e["fim"] and time.time() - e["fim"] > 86400]:
+            del ENVIOS[k]
+        ENVIOS[envio_id] = estado
+
+    def rodar() -> None:
+        try:
+            _enviar_acessos(criados, autor, resultado, intervalo=CFG.email_intervalo_s)
+        finally:
+            estado["terminado"], estado["fim"] = True, time.time()
+
+    threading.Thread(target=rodar, daemon=True, name=f"envio-acessos-{envio_id[:6]}").start()
+    return envio_id, dict(resultado)
 
 
 @app.get("/api/usuarios")
@@ -1073,8 +1127,21 @@ def api_criar_lote(
     if solucoes:
         detalhe += f". Acesso a {_nomes_solucoes(solucoes)}"
     AUTH.registrar(autor, "Criou usuários em lote", detalhe)
-    envios = _enviar_acessos(criados, autor) if enviar_email else {}
-    return {"criados": [{**_publico(u), "senha_temporaria": s, "email_envio": envios.get(u.id)} for u, s in criados]}
+    # O envio roda em segundo plano: a tela recebe as senhas na hora e acompanha os e-mails.
+    envio_id, envios = _iniciar_envio(criados, autor) if enviar_email else (None, {})
+    return {"envio": envio_id, "intervalo_s": CFG.email_intervalo_s,
+            "criados": [{**_publico(u), "senha_temporaria": s, "email_envio": envios.get(u.id)} for u, s in criados]}
+
+
+@app.get("/api/usuarios/envios/{envio_id}")
+def api_envio_acessos(envio_id: str, _: Usuario = Depends(exigir_admin)) -> dict:
+    estado = ENVIOS.get(envio_id)
+    if estado is None:
+        raise HTTPException(404, "Envio não encontrado (o portal pode ter sido reiniciado).")
+    resultado = dict(estado["resultado"])
+    return {"terminado": estado["terminado"], "total": estado["total"],
+            "feitos": sum(1 for r in resultado.values() if r["para"] and not r["pendente"]),
+            "resultado": {str(k): v for k, v in resultado.items()}}
 
 
 @app.patch("/api/usuarios/{uid}")

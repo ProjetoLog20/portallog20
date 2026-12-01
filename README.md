@@ -280,6 +280,8 @@ use `http://<ip>:9101` como endereço público. As portas internas (8101 em dian
 | `PORTAL_BIND_SOLUCOES` | `127.0.0.1` | `0.0.0.0` publica as soluções na rede |
 | `PORTAL_HOST` / `PORTAL_PORTA` | `127.0.0.1` / `8000` | Onde o portal escuta |
 | `PORTAL_SESSAO_HORAS` | `12` | Horas sem uso até o login vencer (cada uso renova; no máximo 30 dias desde o login) |
+| `PORTAL_SENHA_TEMPORARIA_DIAS` | `7` | Dias de validade da senha temporária (criar usuário, redefinir senha). `0` = não vence |
+| `PORTAL_EMAIL_INTERVALO` | `2.5` | Segundos entre um e-mail e outro no envio de acessos em lote (limite do provedor) |
 | `PORTAL_COOKIE_SEGURO` | `true` com `https://` no `PORTAL_URL_BASE` | Cookie de sessão só em conexão segura |
 | `PORTAL_BIND_PORTAL` | `0.0.0.0` | `127.0.0.1` fecha a porta 8000 para a rede (com HTTPS, o portal fica só pelo Caddy) |
 | `PORTAL_PORTA_HTTPS` / `PORTAL_PORTA_HTTP` | `443` / `80` | Portas do Caddy na VM para o portal em https e o redirecionamento |
@@ -322,8 +324,19 @@ Ao criar um usuário (um a um ou em lote), marque **Enviar login e senha por e-m
 e-mail no cadastro recebe o endereço do portal, o login e a senha temporária. O envio usa o
 servidor de e-mail configurado em **Alertas → E-mail** (sem ele, a opção fica desligada). A conta
 é criada mesmo se o envio falhar; o resultado de cada pessoa aparece no final e a senha continua
-na tela para entregar à mão. Como a senha temporária vale só até o primeiro acesso, o e-mail
-deixa de servir depois que a pessoa cria a própria senha.
+na tela para entregar à mão.
+
+- No lote, os e-mails saem em segundo plano, um a cada `PORTAL_EMAIL_INTERVALO` segundos (padrão
+  2,5 s, abaixo do limite de cerca de 30 por minuto do Office 365). As senhas aparecem na hora e a
+  coluna E-mail acompanha o envio; dá para fechar a janela que o envio continua. Se o portal
+  reiniciar no meio, os que estavam na fila não vão (use **Redefinir senha** para eles).
+- Se o provedor responder com falha temporária (limite de envio), o portal espera 1 minuto e tenta
+  de novo. O mesmo erro 3 vezes seguidas (ex.: remetente recusado) interrompe o envio.
+- A senha temporária vence em `PORTAL_SENHA_TEMPORARIA_DIAS` dias (padrão 7; o e-mail diz a
+  data) e deixa de valer quando a pessoa cria a própria senha. Vencida, o login avisa e a lista
+  de usuários mostra **Senha temporária vencida**: use **Redefinir senha**. Senhas temporárias de
+  antes desta versão não vencem.
+- Use um remetente que não seja caixa compartilhada: a pasta de enviados guarda as senhas.
 
 ## Segurança
 

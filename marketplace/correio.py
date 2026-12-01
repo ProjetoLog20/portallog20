@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import smtplib
 import ssl
+import time
+from typing import Callable
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
 
@@ -71,17 +73,42 @@ def enviar(smtp: dict, para: list[str], assunto: str, texto: str) -> None:
         raise ErroCorreio(f"O servidor de e-mail não aceitou a mensagem: {exc}") from None
 
 
-def enviar_varios(smtp: dict, mensagens: list[tuple[str, str, str]]) -> list[str]:
+def enviar_varios(smtp: dict, mensagens: list[tuple[str, str, str]], intervalo: float = 0.0,
+                  progresso: Callable[[int, str], None] | None = None, espera_limite: float = 60.0,
+                  max_repetidos: int = 3) -> list[str]:
     """Envia varias mensagens (para, assunto, texto) por uma conexao so.
 
-    Devolve o erro de cada uma, na mesma ordem ("" = enviada). Se a conexao cair no meio, tenta
-    conectar de novo uma vez antes de marcar as restantes como nao enviadas."""
+    Devolve o erro de cada uma, na mesma ordem ("" = enviada), e avisa `progresso(i, erro)` a cada
+    resultado. `intervalo`: segundos entre uma mensagem e outra (limite de envio do provedor).
+    Falha temporaria (codigo 4xx, ex.: limite de envio): espera `espera_limite` e tenta de novo uma
+    vez. Se a conexao cair, reconecta uma vez. O mesmo erro `max_repetidos` vezes seguidas (ex.:
+    remetente recusado) ou a falta de conexao param o envio: as restantes recebem o mesmo motivo."""
     if not smtp.get("remetente"):
         raise ErroCorreio("O e-mail do remetente não está configurado.")
     erros = [""] * len(mensagens)
     con = None
+    ultimo, repetidos = "", 0
+
+    def fechar() -> None:
+        nonlocal con
+        if con is not None:
+            try:
+                con.close()
+            except (OSError, smtplib.SMTPException):
+                pass
+        con = None
+
+    def parar(desde: int, motivo: str) -> list[str]:
+        for j in range(desde, len(mensagens)):
+            erros[j] = motivo
+            if progresso:
+                progresso(j, motivo)
+        return erros
+
     try:
         for i, (para, assunto, texto) in enumerate(mensagens):
+            if i and intervalo:
+                time.sleep(intervalo)
             msg = _mensagem(smtp, [para], assunto, texto)
             for tentativa in (1, 2):
                 try:
@@ -96,18 +123,25 @@ def enviar_varios(smtp: dict, mensagens: list[tuple[str, str, str]]) -> list[str
                 except ErroCorreio as exc:  # nao conectou (servidor fora, senha recusada...)
                     con = None
                     if tentativa == 2:
-                        # Sem conexao, as restantes tambem nao vao: para de tentar.
-                        for j in range(i, len(mensagens)):
-                            erros[j] = str(exc)
-                        return erros
+                        return parar(i, str(exc))
                 except (OSError, smtplib.SMTPException) as exc:
                     erros[i] = f"O servidor de e-mail não aceitou a mensagem: {exc}"
-                    try:
-                        if con is not None:
-                            con.close()
-                    except (OSError, smtplib.SMTPException):
-                        pass
-                    con = None
+                    fechar()
+                    codigo = getattr(exc, "smtp_code", 0) or 0
+                    if tentativa == 1 and 400 <= codigo < 500 and espera_limite:
+                        time.sleep(espera_limite)  # limite de envio ou falha passageira do servidor
+            erro = erros[i]
+            if erro and not erro.startswith("O servidor de e-mail recusou o endereço"):
+                repetidos = repetidos + 1 if erro == ultimo else 1
+                ultimo = erro
+                if repetidos >= max_repetidos:
+                    if progresso:
+                        progresso(i, erro)
+                    return parar(i + 1, f"{erro} (envio interrompido depois de {repetidos} falhas iguais seguidas)")
+            else:
+                ultimo, repetidos = "", 0
+            if progresso:
+                progresso(i, erro)
     finally:
         if con is not None:
             try:

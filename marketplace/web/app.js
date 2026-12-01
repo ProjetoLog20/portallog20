@@ -185,6 +185,7 @@ function caixaEnviarEmail(id, texto) {
 /** Linha de resultado do envio: "Enviado para x" ou o motivo de não ter ido. */
 function textoEnvio(envio) {
   if (!envio) return null;
+  if (envio.pendente) return h("span", { class: "sub" }, `Na fila: ${envio.para}`);
   return envio.enviado ? h("span", { class: "texto-ok" }, `Enviado para ${envio.para}`)
     : h("span", { class: "texto-erro" }, envio.para ? `Não enviado para ${envio.para}: ${envio.erro}` : envio.erro);
 }
@@ -1156,8 +1157,12 @@ async function carregarUsuarios() {
   return estadoUsuarios.dados;
 }
 
+/** Senha temporária com prazo vencido: só o administrador gera outra (Redefinir senha). */
+const senhaVencida = (u) => u.trocar_senha && u.senha_temp_ate && u.senha_temp_ate * 1000 < Date.now();
+
 function situacaoUsuario(u) {
   if (!u.ativo) return pilula("parado", "Desativado");
+  if (senhaVencida(u)) return pilula("com_problema", "Senha temporária vencida");
   if (u.trocar_senha) return pilula("iniciando", "Aguardando 1º acesso");
   return pilula("rodando", "Ativo");
 }
@@ -1562,7 +1567,7 @@ function dialogoImportar() {
         body: { usuarios: itens.map((i) => ({ usuario: i.usuario, nome: i.nome, perfil: i.perfil, email: i.email })), solucoes: escolha.marcados(), enviar_email: enviar },
       });
       dlg.close();
-      dialogoResultadoLote(r.criados, escolha.marcados());
+      dialogoResultadoLote(r.criados, escolha.marcados(), r.envio, r.intervalo_s || 0);
     } catch (e) {
       errosServidor = new Map((e.dados?.problemas || []).map((p) => [p.linha, p.erro]));
       erroGeral.textContent = e.message;
@@ -1572,45 +1577,92 @@ function dialogoImportar() {
   });
 }
 
-function dialogoResultadoLote(criados, solucoes) {
+function dialogoResultadoLote(criados, solucoes, envioId = null, intervalo = 0) {
   const nomesSol = estadoUsuarios.dados.solucoes.filter((s) => solucoes.includes(s.id)).map((s) => s.nome);
-  const linhas = [["login", "nome", "senha_temporaria", "email", "enviado_por_email"],
-    ...criados.map((c) => [c.usuario, c.nome, c.senha_temporaria, c.email || "", c.email_envio?.enviado ? "sim" : "não"])];
   const textoCopia = criados.map((c) => `${c.usuario}\t${c.nome}\t${c.senha_temporaria}`).join("\n");
   const comEnvio = criados.some((c) => c.email_envio);
-  const enviados = criados.filter((c) => c.email_envio?.enviado).length;
+  const celulas = new Map();  // id do usuário -> célula da coluna E-mail
+  const resumoEnvio = h("p", { "aria-live": "polite" });
+  let baixou = false;
+  let acompanhando = !!envioId;
+  let timer = null;
+
   // Todos receberam por e-mail: fechar sem baixar não perde nada.
-  let baixou = comEnvio && enviados === criados.length;
+  const todosEnviados = () => comEnvio && criados.every((c) => c.email_envio?.enviado);
+  const pintarEnvio = (perdido = false) => {
+    for (const c of criados) celulas.get(c.id)?.replaceChildren(textoEnvio(c.email_envio) || "");
+    if (!comEnvio) return;
+    const comEmail = criados.filter((c) => c.email_envio?.para);
+    const enviados = criados.filter((c) => c.email_envio?.enviado).length;
+    const pendentes = comEmail.filter((c) => c.email_envio.pendente).length;
+    if (perdido) {
+      resumoEnvio.className = "texto-erro";
+      resumoEnvio.textContent = `Não foi possível acompanhar o envio (o portal pode ter sido reiniciado). ${plural(enviados, "e-mail confirmado", "e-mails confirmados")}; para as demais pessoas, entregue a senha abaixo ou use Redefinir senha.`;
+    } else if (pendentes) {
+      const minutos = Math.ceil((pendentes * intervalo) / 60);
+      resumoEnvio.className = "nota";
+      resumoEnvio.textContent = `Enviando e-mails: ${comEmail.length - pendentes} de ${comEmail.length}`
+        + (minutos > 1 ? ` (cerca de ${minutos} min para terminar; pode fechar esta janela, o envio continua)` : "") + ".";
+    } else {
+      resumoEnvio.className = enviados === criados.length ? "texto-ok" : "texto-erro";
+      resumoEnvio.textContent = enviados === criados.length ? `Login e senha enviados por e-mail para ${plural(enviados, "pessoa", "pessoas")}.`
+        : `${plural(enviados, "e-mail enviado", "e-mails enviados")} de ${criados.length}. Entregue a senha às demais pessoas (veja a coluna E-mail).`;
+    }
+    if (todosEnviados()) baixou = true;
+  };
+  const consultar = async () => {
+    timer = null;
+    if (!acompanhando) return;
+    try {
+      const r = await api(`/api/usuarios/envios/${envioId}`);
+      for (const c of criados) if (r.resultado[c.id]) c.email_envio = r.resultado[c.id];
+      pintarEnvio();
+      if (r.terminado) acompanhando = false;
+    } catch (e) {
+      if (e.status === 404) { acompanhando = false; pintarEnvio(true); return; }
+      // Falha passageira da rede: tenta de novo na próxima volta.
+    }
+    if (acompanhando) timer = setTimeout(consultar, 3000);
+  };
+
   const dlg = dialogo({
     titulo: `${plural(criados.length, "usuário criado", "usuários criados")}`,
     descricao: nomesSol.length ? `Com acesso a ${nomesSol.join(", ")}.` : "Sem sistemas liberados ainda. Use o painel de Acessos para liberar.",
     largo: true,
     corpo: [
-      comEnvio ? h("p", { class: enviados === criados.length ? "texto-ok" : "texto-erro" },
-        enviados === criados.length ? `Login e senha enviados por e-mail para ${plural(enviados, "pessoa", "pessoas")}.`
-          : `${plural(enviados, "e-mail enviado", "e-mails enviados")} de ${criados.length}. Entregue a senha às demais pessoas (veja a coluna E-mail).`) : null,
+      comEnvio ? resumoEnvio : null,
       h("div", { class: "senha-temp" },
         h("strong", {}, "Salve as senhas agora"),
         h("small", {}, "Elas não serão mostradas de novo. Entregue cada senha somente à pessoa dona do login e apague o arquivo depois. No primeiro acesso cada um cria a própria senha.")),
       h("div", { class: "tabela-rolagem limite" }, h("table", { class: "tabela-simples" },
         h("thead", {}, h("tr", {}, h("th", {}, "Login"), h("th", {}, "Nome"), h("th", {}, "Senha temporária"), comEnvio ? h("th", {}, "E-mail") : null)),
-        h("tbody", {}, criados.map((c) => h("tr", {}, h("td", {}, h("code", {}, c.usuario)), h("td", {}, c.nome), h("td", {}, h("code", { class: "senha" }, c.senha_temporaria)),
-          comEnvio ? h("td", {}, textoEnvio(c.email_envio)) : null))))),
+        h("tbody", {}, criados.map((c) => {
+          const td = comEnvio ? h("td", {}) : null;
+          if (td) celulas.set(c.id, td);
+          return h("tr", {}, h("td", {}, h("code", {}, c.usuario)), h("td", {}, c.nome), h("td", {}, h("code", { class: "senha" }, c.senha_temporaria)), td);
+        })))),
     ],
     rodape: [
       h("button", { type: "button", class: "botao", onclick: (ev) => copiar(textoCopia, ev.currentTarget) }, "Copiar tudo"),
-      h("button", { type: "button", class: "botao", onclick: () => { baixou = true; baixarCsv(`usuarios-criados-${hojeIso()}.csv`, linhas); } }, "Baixar planilha"),
+      h("button", { type: "button", class: "botao", onclick: () => {
+        baixou = true;
+        baixarCsv(`usuarios-criados-${hojeIso()}.csv`, [["login", "nome", "senha_temporaria", "email", "enviado_por_email"],
+          ...criados.map((c) => [c.usuario, c.nome, c.senha_temporaria, c.email || "",
+            c.email_envio?.enviado ? "sim" : c.email_envio?.pendente ? "na fila" : "não"])]);
+      } }, "Baixar planilha"),
       h("span", { class: "espaco" }),
       h("button", {
         type: "button", class: "botao primario",
         onclick: async () => {
-          if (!baixou && !(await confirmar({ titulo: "Fechar sem baixar as senhas?", texto: "Depois de fechar, só é possível gerar senhas novas com Redefinir senha, uma pessoa por vez.", botao: "Fechar mesmo assim" }))) return;
+          if (!baixou && !(await confirmar({ titulo: "Fechar sem baixar as senhas?", texto: "Depois de fechar, só é possível gerar senhas novas com Redefinir senha, uma pessoa por vez. Os e-mails que estão na fila continuam sendo enviados.", botao: "Fechar mesmo assim" }))) return;
           dlg.close();
         },
       }, "Concluir"),
     ],
-    aoFechar: async () => { await carregarUsuarios(); pintarUsuarios(); },
+    aoFechar: async () => { acompanhando = false; if (timer) clearTimeout(timer); await carregarUsuarios(); pintarUsuarios(); },
   });
+  pintarEnvio();
+  if (acompanhando) timer = setTimeout(consultar, 1500);
   // Esc também passa pela confirmação.
   dlg.addEventListener("cancel", (ev) => { if (!baixou) { ev.preventDefault(); dlg.querySelector(".dialogo-rodape .primario").click(); } });
 }
