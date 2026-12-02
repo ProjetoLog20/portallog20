@@ -66,6 +66,10 @@ PORTAL_SESSAO_HORAS=12
 # PORTAL_SENHA_TEMPORARIA_DIAS=7
 # PORTAL_EMAIL_INTERVALO=2.5
 
+# "Esqueci minha senha" na tela de login (usa o e-mail de Alertas) e validade da senha enviada (minutos).
+# PORTAL_ESQUECI_SENHA=true
+# PORTAL_ESQUECI_SENHA_MINUTOS=60
+
 # ---- HTTPS com certificado proprio: um nome com portas (README, "HTTPS com certificado proprio") ----
 # O jeito facil: bash deploy/ligar-https.sh portal.log20.com.br certificado.pfx (ajusta estas linhas).
 # Arquivos em dados/certificados/certificado.pem e chave.pem (sem senha). O cookie seguro e o

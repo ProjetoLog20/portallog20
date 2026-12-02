@@ -27,7 +27,7 @@ from .alertas import Alertas, ErroAlertas
 from .backup import Backups, ErroBackup, formatar_tamanho, resumo
 from .catalog import cpus_validas, memoria_mb
 from .uso import INFRA, Uso
-from .auth import Autenticacao, ErroAuth, ErroLote, Usuario
+from .auth import Autenticacao, ErroAuth, ErroLote, LimiteTentativas, Usuario
 from .catalog import Solucao, carregar_catalogo
 from .manager import ACOES, Armazenamento, Gerenciador
 
@@ -250,6 +250,77 @@ def api_login(request: Request, response: Response, usuario: str = Body(...), se
     u, token = AUTH.login(usuario, senha, ip)
     _definir_cookie(response, token)
     return _publico(u, request)
+
+
+# "Esqueci minha senha": poucos pedidos por login (3 por hora) e por IP (10 por hora).
+ESQUECI_POR_USUARIO = LimiteTentativas(maximo=3, janela_s=3600)
+ESQUECI_POR_IP = LimiteTentativas(maximo=10, janela_s=3600)
+RESPOSTA_ESQUECI = ("Se o usuário existir e tiver e-mail cadastrado, uma senha temporária vai chegar em alguns "
+                    "minutos. Confira também a caixa de spam. A sua senha atual continua valendo.")
+
+
+def _esqueci_disponivel() -> bool:
+    return CFG.esqueci_senha and _smtp_portal() is not None
+
+
+@app.get("/api/auth/opcoes")
+def api_auth_opcoes() -> dict:
+    """O que a tela de login oferece (publico: so diz se o 'Esqueci minha senha' esta ligado)."""
+    return {"esqueci_senha": _esqueci_disponivel(), "esqueci_minutos": CFG.esqueci_minutos}
+
+
+@app.post("/api/auth/esqueci")
+def api_esqueci_senha(request: Request, usuario: str = Body(..., embed=True)) -> dict:
+    """Envia uma senha temporaria ao e-mail da conta. A resposta e sempre a mesma (nao revela se o
+    login existe) e o trabalho (scrypt e SMTP) fica em segundo plano, para o tempo de resposta tambem
+    nao revelar."""
+    ident = (usuario or "").strip()
+    if not ident or len(ident) > 254:
+        raise HTTPException(400, "Informe o seu usuário ou e-mail.")
+    if not _esqueci_disponivel():
+        raise HTTPException(503, "O envio de senha por e-mail não está disponível. Fale com o administrador do portal.")
+    ip = _ip_cliente(request)
+    chave_ip, chave_u = f"ip:{ip}", f"u:{ident.lower()}"
+    if ESQUECI_POR_IP.bloqueado(chave_ip) or ESQUECI_POR_USUARIO.bloqueado(chave_u):
+        raise HTTPException(429, "Muitos pedidos de nova senha. Aguarde uma hora e tente de novo, ou fale com o administrador.")
+    ESQUECI_POR_IP.falhou(chave_ip)
+    ESQUECI_POR_USUARIO.falhou(chave_u)
+    threading.Thread(target=_processar_esqueci, args=(ident, ip), daemon=True, name="esqueci-senha").start()
+    return {"ok": True, "mensagem": RESPOSTA_ESQUECI}
+
+
+def _mensagem_esqueci(u: Usuario, senha: str, vence: float) -> tuple[str, str]:
+    portal = CFG.url_publica or CFG.url_base
+    quando = datetime.fromtimestamp(vence).strftime("%H:%M de %d/%m/%Y")
+    return "Nova senha temporária do Portal de Soluções LOG20", (
+        f"Olá, {u.nome}.\n\n"
+        "Recebemos um pedido de nova senha para a sua conta no Portal de Soluções LOG20.\n\n"
+        f"Endereço: {portal}\n"
+        f"Login: {u.usuario}\n"
+        f"Senha temporária: {senha}\n\n"
+        f"Ela vale até as {quando}. Ao entrar com ela, você precisará criar uma nova senha.\n"
+        "A sua senha atual continua valendo até você usar a temporária.\n\n"
+        "Se não foi você que pediu, ignore este e-mail.\n")
+
+
+def _processar_esqueci(ident: str, ip: str) -> None:
+    try:
+        pedidos = AUTH.pedir_nova_senha(ident, CFG.esqueci_minutos)
+        if not pedidos:
+            return
+        smtp = _smtp_portal()
+        mensagens = [(u.email, *_mensagem_esqueci(u, s, vence)) for u, s, vence in pedidos]
+        try:
+            erros = correio.enviar_varios(smtp, mensagens) if smtp else ["e-mail não configurado"] * len(pedidos)
+        except correio.ErroCorreio as exc:
+            erros = [str(exc)] * len(pedidos)
+        del mensagens
+        for (u, _, _), erro in zip(pedidos, erros):
+            AUTH.registrar(None, "Senha temporária pedida pela pessoa",
+                           f"{u.usuario}: " + (f"enviada para {u.email}" if not erro else f"e-mail não enviado ({erro})")
+                           + (f" (IP {ip})" if ip else ""))
+    except Exception as exc:  # noqa: BLE001 - segundo plano: registra e segue
+        print(f"[esqueci-senha] falha: {exc}", flush=True)
 
 
 @app.post("/api/auth/logout")
