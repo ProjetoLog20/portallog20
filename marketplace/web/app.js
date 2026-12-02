@@ -291,6 +291,7 @@ document.addEventListener("click", (ev) => {
 
 function telaLogin() {
   const erro = h("p", { class: "form-erro", role: "alert", hidden: true });
+  const rodapeEsqueci = h("p", { class: "nota" }, "Esqueceu a senha? Entre em contato com o administrador.");
   const form = h("form", { class: "login-form" },
     h("div", { class: "campo" }, h("label", { for: "login-usuario" }, "Usuário"),
       h("input", { id: "login-usuario", name: "usuario", type: "text", autocomplete: "username", required: true, autofocus: true })),
@@ -327,7 +328,48 @@ function telaLogin() {
           h("h1", {}, "Entrar no portal"),
           h("p", {}, "Use o usuário e a senha que o administrador passou para você."),
           form,
-          h("p", { class: "nota" }, "Esqueceu a senha? Entre em contato com o administrador.")))));
+          rodapeEsqueci))));
+  // "Esqueci minha senha" só aparece com o e-mail configurado no portal.
+  api("/api/auth/opcoes").then((o) => {
+    if (!o.esqueci_senha) return;
+    rodapeEsqueci.replaceChildren(h("button", { type: "button", class: "botao sutil", onclick: () => telaEsqueci(form.usuario.value.trim()) }, "Esqueci minha senha"));
+  }).catch(() => {});
+}
+
+/** Pede uma senha temporária por e-mail. A resposta é sempre a mesma: não revela se o login existe. */
+function telaEsqueci(inicial = "") {
+  const caixa = document.querySelector(".login-caixa");
+  if (!caixa) return;
+  const erro = h("p", { class: "form-erro", role: "alert", hidden: true });
+  const ok = h("p", { class: "texto-ok", role: "status", hidden: true });
+  const form = h("form", { class: "login-form" },
+    h("div", { class: "campo" }, h("label", { for: "esqueci-usuario" }, "Usuário ou e-mail"),
+      h("input", { id: "esqueci-usuario", name: "usuario", type: "text", autocomplete: "username", required: true, maxlength: 254, value: inicial })),
+    erro, ok,
+    h("button", { type: "submit", class: "botao primario largo" }, "Enviar senha temporária"));
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    erro.hidden = true;
+    const botao = form.querySelector("button[type=submit]");
+    botao.disabled = true;
+    try {
+      const r = await api("/api/auth/esqueci", { method: "POST", body: { usuario: form.usuario.value.trim() } });
+      ok.textContent = r.mensagem;
+      ok.hidden = false;
+      botao.textContent = "Pedido enviado";
+    } catch (e) {
+      erro.textContent = e.message;
+      erro.hidden = false;
+      botao.disabled = false;
+    }
+  });
+  caixa.replaceChildren(
+    h("img", { class: "logo-login", src: "/static/marca/logolog20.png", alt: "LOG20 Logística", width: "152", height: "54" }),
+    h("h1", {}, "Esqueci minha senha"),
+    h("p", {}, "Informe o seu usuário (ou o e-mail cadastrado). Uma senha temporária vai para o e-mail da sua conta; ao entrar com ela, você cria uma senha nova."),
+    form,
+    h("button", { type: "button", class: "botao sutil", onclick: () => telaLogin() }, "Voltar para o login"));
+  form.usuario.focus();
 }
 
 function telaSenha() {

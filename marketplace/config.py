@@ -69,6 +69,10 @@ class Config:
     # Segundos entre um e-mail e outro no envio de acessos em lote (limite do provedor; o Office 365
     # aceita cerca de 30 mensagens por minuto por caixa).
     email_intervalo_s: float = 2.5
+    # "Esqueci minha senha" na tela de login (precisa do e-mail configurado em Alertas) e quantos
+    # minutos vale a senha temporaria enviada.
+    esqueci_senha: bool = True
+    esqueci_minutos: int = 60
 
     @property
     def pasta_solucoes_locais(self) -> Path:
@@ -150,6 +154,8 @@ def carregar() -> Config:
         uso_dias=max(1, int(os.environ.get("PORTAL_USO_DIAS", "").strip() or 7)),
         senha_temporaria_dias=max(0, int(os.environ.get("PORTAL_SENHA_TEMPORARIA_DIAS", "").strip() or 7)),
         email_intervalo_s=max(0.0, float(os.environ.get("PORTAL_EMAIL_INTERVALO", "").strip() or 2.5)),
+        esqueci_senha=_bool("PORTAL_ESQUECI_SENHA", True),
+        esqueci_minutos=max(5, int(os.environ.get("PORTAL_ESQUECI_SENHA_MINUTOS", "").strip() or 60)),
     )
 
 

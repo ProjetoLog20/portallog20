@@ -30,7 +30,9 @@ CREATE TABLE IF NOT EXISTS usuarios (
   criado_em REAL NOT NULL,
   ultimo_login REAL,
   email TEXT NOT NULL DEFAULT '',
-  senha_temp_ate REAL
+  senha_temp_ate REAL,
+  senha_reset_hash TEXT,
+  senha_reset_ate REAL
 );
 CREATE TABLE IF NOT EXISTS sessoes (
   token_hash TEXT PRIMARY KEY,
@@ -214,6 +216,10 @@ class Autenticacao:
             # Senhas temporarias de antes do prazo ficam sem vencimento (NULL).
             if "senha_temp_ate" not in colunas:
                 db.execute("ALTER TABLE usuarios ADD COLUMN senha_temp_ate REAL")
+            # Senha temporaria pedida pela pessoa ("Esqueci minha senha"), ainda nao usada.
+            if "senha_reset_hash" not in colunas:
+                db.execute("ALTER TABLE usuarios ADD COLUMN senha_reset_hash TEXT")
+                db.execute("ALTER TABLE usuarios ADD COLUMN senha_reset_ate REAL")
         self.limite = LimiteTentativas()
 
     @contextmanager
@@ -492,13 +498,43 @@ class Autenticacao:
         senha = senha_temporaria()
         with self._db() as db:
             cur = db.execute(
-                "UPDATE usuarios SET senha_hash = ?, trocar_senha = 1, senha_temp_ate = ? WHERE id = ?",
+                "UPDATE usuarios SET senha_hash = ?, trocar_senha = 1, senha_temp_ate = ?,"
+                " senha_reset_hash = NULL, senha_reset_ate = NULL WHERE id = ?",
                 (gerar_hash(senha), self._vence_em(), uid)
             )
             if cur.rowcount == 0:
                 raise ErroAuth("Usuario nao encontrado.")
             db.execute("DELETE FROM sessoes WHERE usuario_id = ?", (uid,))
         return senha
+
+    MAX_CONTAS_POR_EMAIL = 5
+
+    def pedir_nova_senha(self, identificador: str, minutos: int) -> list[tuple[Usuario, str, float]]:
+        """"Esqueci minha senha": gera uma senha temporaria para a conta ativa com esse login (ou, se
+        nenhuma, para as contas ativas com esse e-mail), desde que tenha e-mail.
+
+        A senha atual NAO muda: quem pede por outra pessoa nao a deixa sem acesso. A temporaria vale
+        `minutos` e, se usada no login, vira a senha da conta (com troca obrigatoria). Um pedido novo
+        substitui o anterior. Devolve [(usuario, senha, vence_em)]; vazio se nao achou ninguem."""
+        ident = (identificador or "").strip()
+        if not ident or len(ident) > 254:
+            return []
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM usuarios WHERE usuario = ? AND ativo = 1 AND email != ''",
+                              (ident,)).fetchall()
+            if not rows and EMAIL_RE.match(ident):
+                rows = db.execute("SELECT * FROM usuarios WHERE email = ? COLLATE NOCASE AND ativo = 1 LIMIT ?",
+                                  (ident, self.MAX_CONTAS_POR_EMAIL)).fetchall()
+        if not rows:
+            return []
+        vence = time.time() + max(1, minutos) * 60
+        pedidos = [(_usuario(r), senha_temporaria()) for r in rows]
+        hashes = [gerar_hash(s) for _, s in pedidos]  # scrypt fora da transacao
+        with self._db() as db:
+            for (u, _), hash_ in zip(pedidos, hashes):
+                db.execute("UPDATE usuarios SET senha_reset_hash = ?, senha_reset_ate = ? WHERE id = ?",
+                           (hash_, vence, u.id))
+        return [(u, s, vence) for u, s in pedidos]
 
     def trocar_senha(self, uid: int, atual: str, nova: str, manter_token: str | None = None) -> None:
         validar_senha(nova)
@@ -509,7 +545,8 @@ class Autenticacao:
             if conferir_senha(nova, row["senha_hash"]):
                 raise ErroAuth("A nova senha precisa ser diferente da atual.")
             db.execute(
-                "UPDATE usuarios SET senha_hash = ?, trocar_senha = 0, senha_temp_ate = NULL WHERE id = ?",
+                "UPDATE usuarios SET senha_hash = ?, trocar_senha = 0, senha_temp_ate = NULL,"
+                " senha_reset_hash = NULL, senha_reset_ate = NULL WHERE id = ?",
                 (gerar_hash(nova), uid)
             )
             # Encerra as outras sessoes; a atual continua.
@@ -524,10 +561,19 @@ class Autenticacao:
         with self._db() as db:
             row = db.execute("SELECT * FROM usuarios WHERE usuario = ?", (usuario.strip(),)).fetchone()
             ok = conferir_senha(senha, row["senha_hash"] if row else _HASH_FALSO)
-            if not row or not ok or not row["ativo"]:
+            agora = time.time()
+            # "Esqueci minha senha": a senha atual continua valendo; a temporaria pedida tambem, ate vencer.
+            pedida = (row is not None and not ok and row["senha_reset_hash"]
+                      and (row["senha_reset_ate"] or 0) > agora and conferir_senha(senha, row["senha_reset_hash"]))
+            if not row or not (ok or pedida) or not row["ativo"]:
                 self.limite.falhou(chave_ip, chave_user)
                 raise ErroAuth("Usuario ou senha incorretos.")
-            agora = time.time()
+            if pedida:
+                # Passa a ser a senha da conta, com troca obrigatoria agora; as outras sessoes caem.
+                db.execute("UPDATE usuarios SET senha_hash = senha_reset_hash, trocar_senha = 1, senha_temp_ate = NULL,"
+                           " senha_reset_hash = NULL, senha_reset_ate = NULL WHERE id = ?", (row["id"],))
+                db.execute("DELETE FROM sessoes WHERE usuario_id = ?", (row["id"],))
+                row = db.execute("SELECT * FROM usuarios WHERE id = ?", (row["id"],)).fetchone()
             # Senha certa, mas temporaria e vencida: so o administrador gera outra.
             if row["trocar_senha"] and row["senha_temp_ate"] and agora > row["senha_temp_ate"]:
                 raise ErroAuth("A sua senha temporária venceu. Peça ao administrador do portal para redefinir a sua senha.")

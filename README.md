@@ -282,6 +282,8 @@ use `http://<ip>:9101` como endereço público. As portas internas (8101 em dian
 | `PORTAL_SESSAO_HORAS` | `12` | Horas sem uso até o login vencer (cada uso renova; no máximo 30 dias desde o login) |
 | `PORTAL_SENHA_TEMPORARIA_DIAS` | `7` | Dias de validade da senha temporária (criar usuário, redefinir senha). `0` = não vence |
 | `PORTAL_EMAIL_INTERVALO` | `2.5` | Segundos entre um e-mail e outro no envio de acessos em lote (limite do provedor) |
+| `PORTAL_ESQUECI_SENHA` | `true` | `false` tira o "Esqueci minha senha" da tela de login |
+| `PORTAL_ESQUECI_SENHA_MINUTOS` | `60` | Minutos de validade da senha temporária pedida pelo "Esqueci minha senha" |
 | `PORTAL_COOKIE_SEGURO` | `true` com `https://` no `PORTAL_URL_BASE` | Cookie de sessão só em conexão segura |
 | `PORTAL_BIND_PORTAL` | `0.0.0.0` | `127.0.0.1` fecha a porta 8000 para a rede (com HTTPS, o portal fica só pelo Caddy) |
 | `PORTAL_PORTA_HTTPS` / `PORTAL_PORTA_HTTP` | `443` / `80` | Portas do Caddy na VM para o portal em https e o redirecionamento |
@@ -337,6 +339,22 @@ na tela para entregar à mão.
   de usuários mostra **Senha temporária vencida**: use **Redefinir senha**. Senhas temporárias de
   antes desta versão não vencem.
 - Use um remetente que não seja caixa compartilhada: a pasta de enviados guarda as senhas.
+
+## Esqueci minha senha
+
+Com o e-mail configurado em **Alertas → E-mail**, a tela de login mostra **Esqueci minha senha**.
+A pessoa informa o usuário (ou o e-mail cadastrado) e recebe no e-mail da conta uma senha
+temporária, que vale `PORTAL_ESQUECI_SENHA_MINUTOS` minutos (padrão 60).
+
+- A senha atual **continua valendo** até a temporária ser usada: alguém que peça pela conta de
+  outra pessoa não a deixa sem acesso. Ao entrar com a temporária, ela vira a senha da conta, a
+  pessoa cria uma nova na hora e as outras sessões são encerradas.
+- A resposta é sempre a mesma, exista ou não o login, e o envio acontece em segundo plano (o
+  tempo de resposta também não revela nada). Contas sem e-mail ou desativadas não recebem.
+- Limite: 3 pedidos por hora por login e 10 por hora por IP. Cada envio fica no histórico de
+  alterações (autor "sistema", com o IP).
+- Também resolve a senha temporária vencida. Um pedido novo substitui o anterior; o
+  "Redefinir senha" do administrador e a troca de senha cancelam o pedido pendente.
 
 ## Segurança
 
