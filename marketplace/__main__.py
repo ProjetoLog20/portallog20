@@ -25,7 +25,7 @@ from .auth import Autenticacao, ErroAuth
 
 def _auth() -> Autenticacao:
     cfg = config_mod.carregar()
-    return Autenticacao(cfg.pasta_dados / "portal.db", sessao_horas=cfg.sessao_horas)
+    return Autenticacao(cfg.pasta_dados / "portal.db", sessao_horas=cfg.sessao_horas, senha_temporaria_dias=cfg.senha_temporaria_dias)
 
 
 def criar_admin(args: argparse.Namespace) -> int:

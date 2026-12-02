@@ -61,6 +61,11 @@ PORTAL_POSTGRES_SENHA=
 # Login vence depois de tantas horas SEM USO (usar o portal ou um sistema renova; maximo 30 dias).
 PORTAL_SESSAO_HORAS=12
 
+# Validade da senha temporaria (dias; 0 = nao vence) e intervalo entre e-mails no envio de acessos
+# em lote (segundos; o Office 365 aceita cerca de 30 mensagens por minuto).
+# PORTAL_SENHA_TEMPORARIA_DIAS=7
+# PORTAL_EMAIL_INTERVALO=2.5
+
 # ---- HTTPS com certificado proprio: um nome com portas (README, "HTTPS com certificado proprio") ----
 # O jeito facil: bash deploy/ligar-https.sh portal.log20.com.br certificado.pfx (ajusta estas linhas).
 # Arquivos em dados/certificados/certificado.pem e chave.pem (sem senha). O cookie seguro e o

@@ -64,6 +64,11 @@ class Config:
     # Painel de uso: intervalo da coleta e quantos dias de historico guardar.
     uso_intervalo_s: int = 60
     uso_dias: int = 7
+    # Dias de validade da senha temporaria (criar usuario, redefinir senha); 0 = nao vence.
+    senha_temporaria_dias: int = 7
+    # Segundos entre um e-mail e outro no envio de acessos em lote (limite do provedor; o Office 365
+    # aceita cerca de 30 mensagens por minuto por caixa).
+    email_intervalo_s: float = 2.5
 
     @property
     def pasta_solucoes_locais(self) -> Path:
@@ -143,6 +148,8 @@ def carregar() -> Config:
         limite_processos=int(os.environ.get("PORTAL_LIMITE_PROCESSOS", "").strip() or 1024),
         uso_intervalo_s=max(15, int(os.environ.get("PORTAL_USO_INTERVALO", "").strip() or 60)),
         uso_dias=max(1, int(os.environ.get("PORTAL_USO_DIAS", "").strip() or 7)),
+        senha_temporaria_dias=max(0, int(os.environ.get("PORTAL_SENHA_TEMPORARIA_DIAS", "").strip() or 7)),
+        email_intervalo_s=max(0.0, float(os.environ.get("PORTAL_EMAIL_INTERVALO", "").strip() or 2.5)),
     )
 
 

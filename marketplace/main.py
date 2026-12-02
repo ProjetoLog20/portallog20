@@ -6,6 +6,10 @@ import contextlib
 import html
 import os
 import re
+import secrets
+import threading
+import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
@@ -40,7 +44,7 @@ app = FastAPI(
 )
 app.mount("/static", StaticFiles(directory=PASTA_WEB), name="static")
 
-AUTH = Autenticacao(CFG.pasta_dados / "portal.db", sessao_horas=CFG.sessao_horas)
+AUTH = Autenticacao(CFG.pasta_dados / "portal.db", sessao_horas=CFG.sessao_horas, senha_temporaria_dias=CFG.senha_temporaria_dias)
 _estado: dict = {}
 
 
@@ -202,7 +206,8 @@ def exigir_admin(request: Request, usuario: Usuario = Depends(exigir_liberado)) 
 
 
 def _publico(u: Usuario, request: Request | None = None) -> dict:
-    dados = {"id": u.id, "usuario": u.usuario, "nome": u.nome, "perfil": u.perfil, "trocar_senha": u.trocar_senha}
+    dados = {"id": u.id, "usuario": u.usuario, "nome": u.nome, "perfil": u.perfil, "trocar_senha": u.trocar_senha,
+             "email": u.email}
     if u.admin and request is not None and not _rede_admin(request):
         # Administrador fora da rede da empresa: usa os sistemas, mas a tela esconde a administracao.
         dados["admin_fora"] = True
@@ -976,9 +981,104 @@ def _lista_curta(nomes: list[str], limite: int = 8) -> str:
     return ", ".join(nomes[:limite]) + (f" e mais {resto}" if resto > 0 else "")
 
 
+def _smtp_portal() -> dict | None:
+    """O servidor de e-mail configurado em Alertas (o mesmo dos avisos), ou None."""
+    try:
+        smtp = ALERTAS.smtp(ALERTAS.ajustes())
+    except Exception:  # noqa: BLE001 - ajustes ilegiveis: trata como sem e-mail
+        return None
+    return smtp if smtp and smtp.get("servidor") and smtp.get("remetente") else None
+
+
+def _mensagem_acesso(u: Usuario, senha: str) -> tuple[str, str]:
+    portal = CFG.url_publica or CFG.url_base
+    validade = (f"Essa senha temporária vale até {datetime.fromtimestamp(u.senha_temp_ate).strftime('%d/%m/%Y')}.\n"
+                if u.senha_temp_ate else "")
+    return "Seu acesso ao Portal de Soluções LOG20", (
+        f"Olá, {u.nome}.\n\n"
+        "Sua conta no Portal de Soluções LOG20 foi criada.\n\n"
+        f"Endereço: {portal}\n"
+        f"Login: {u.usuario}\n"
+        f"Senha temporária: {senha}\n\n"
+        "Ao acessar pela primeira vez, você precisará criar a sua própria senha.\n" + validade)
+
+
+def _enviar_acessos(criados: list[tuple[Usuario, str]], autor: Usuario, resultado: dict | None = None,
+                    intervalo: float = 0.0) -> dict[int, dict]:
+    """Envia login e senha temporaria para quem tem e-mail. {id: {"para", "enviado", "pendente", "erro"}}.
+
+    `resultado` (opcional) e atualizado a cada mensagem: e o que a tela consulta no envio em lote."""
+    com_email = [(u, s) for u, s in criados if u.email]
+    if resultado is None:
+        resultado = _resultado_inicial(criados)
+    if not com_email:
+        return resultado
+    smtp = _smtp_portal()
+    if smtp is None:
+        for u, _ in com_email:
+            resultado[u.id] = {"para": u.email, "enviado": False, "pendente": False,
+                               "erro": "O servidor de e-mail não está configurado (Alertas → E-mail)."}
+        return resultado
+
+    def anotar(i: int, erro: str) -> None:
+        u = com_email[i][0]
+        resultado[u.id] = {"para": u.email, "enviado": not erro, "pendente": False, "erro": erro}
+
+    mensagens = [(u.email, *_mensagem_acesso(u, s)) for u, s in com_email]
+    try:
+        correio.enviar_varios(smtp, mensagens, intervalo=intervalo, progresso=anotar)
+    except correio.ErroCorreio as exc:
+        for i in range(len(com_email)):
+            anotar(i, str(exc))
+    except Exception as exc:  # noqa: BLE001 - nada fica "pendente" para sempre
+        for i, (u, _) in enumerate(com_email):
+            if resultado[u.id].get("pendente"):
+                anotar(i, f"Falha inesperada no envio: {exc}")
+    del mensagens  # as senhas nao ficam guardadas
+    enviados = [u.usuario for u, _ in com_email if resultado[u.id].get("enviado")]
+    if enviados:
+        AUTH.registrar(autor, "Enviou o acesso por e-mail", f"{len(enviados)}: {_lista_curta(enviados)}")
+    return resultado
+
+
+def _resultado_inicial(criados: list[tuple[Usuario, str]]) -> dict[int, dict]:
+    return {u.id: ({"para": u.email, "enviado": False, "pendente": True, "erro": ""} if u.email
+                   else {"para": "", "enviado": False, "pendente": False, "erro": "Sem e-mail no cadastro."})
+            for u, _ in criados}
+
+
+# Envios em lote em andamento: rodam em segundo plano, espacados (limite do provedor), e a tela
+# acompanha por /api/usuarios/envios/<id>. Ficam so na memoria e somem 1 dia depois de terminar.
+ENVIOS: dict[str, dict] = {}
+_ENVIOS_TRAVA = threading.Lock()
+
+
+def _iniciar_envio(criados: list[tuple[Usuario, str]], autor: Usuario) -> tuple[str | None, dict]:
+    resultado = _resultado_inicial(criados)
+    total = sum(1 for u, _ in criados if u.email)
+    if not total:
+        return None, resultado
+    envio_id = secrets.token_urlsafe(12)
+    estado = {"resultado": resultado, "total": total, "terminado": False, "fim": None, "autor": autor.id}
+    with _ENVIOS_TRAVA:
+        for k in [k for k, e in ENVIOS.items() if e["fim"] and time.time() - e["fim"] > 86400]:
+            del ENVIOS[k]
+        ENVIOS[envio_id] = estado
+
+    def rodar() -> None:
+        try:
+            _enviar_acessos(criados, autor, resultado, intervalo=CFG.email_intervalo_s)
+        finally:
+            estado["terminado"], estado["fim"] = True, time.time()
+
+    threading.Thread(target=rodar, daemon=True, name=f"envio-acessos-{envio_id[:6]}").start()
+    return envio_id, dict(resultado)
+
+
 @app.get("/api/usuarios")
 def api_usuarios(_: Usuario = Depends(exigir_admin)) -> dict:
     return {
+        "email_configurado": _smtp_portal() is not None,
         "usuarios": AUTH.listar(),
         "solucoes": [
             {"id": s.id, "nome": s.nome, "categoria": s.categoria, "logo": _logo_url(s),
@@ -994,33 +1094,54 @@ def api_criar_usuario(
     nome: str = Body(...),
     perfil: str = Body("usuario"),
     solucoes: list[str] | None = Body(None),
+    email: str = Body(""),
+    enviar_email: bool = Body(False),
     autor: Usuario = Depends(exigir_admin),
 ) -> dict:
     solucoes = _validar_solucoes(solucoes or [])
-    novo, senha = AUTH.criar_usuario(usuario, nome, perfil)
+    novo, senha = AUTH.criar_usuario(usuario, nome, perfil, email=email)
     if not novo.admin:
         AUTH.definir_acessos(novo.id, solucoes)
     detalhe = f"{novo.usuario} ({'administrador' if novo.admin else 'usuário'})"
     if solucoes and not novo.admin:
         detalhe += f" com acesso a {_nomes_solucoes(solucoes)}"
     AUTH.registrar(autor, "Criou usuário", detalhe)
-    return {"usuario": _publico(novo), "senha_temporaria": senha}
+    # A conta fica criada mesmo se o e-mail falhar: a senha tambem aparece na tela.
+    envio = _enviar_acessos([(novo, senha)], autor)[novo.id] if enviar_email else None
+    return {"usuario": _publico(novo), "senha_temporaria": senha, "email": envio}
 
 
 @app.post("/api/usuarios/lote", status_code=201)
 def api_criar_lote(
     usuarios: list[dict] = Body(...),
     solucoes: list[str] | None = Body(None),
+    enviar_email: bool = Body(False),
     autor: Usuario = Depends(exigir_admin),
 ) -> dict:
-    """Cria varios usuarios (todos ou nenhum) e devolve as senhas temporarias uma unica vez."""
+    """Cria varios usuarios (todos ou nenhum) e devolve as senhas temporarias uma unica vez.
+
+    Com `enviar_email`, cada um que tem e-mail recebe o login e a senha (uma conexao so com o SMTP)."""
     solucoes = _validar_solucoes(solucoes or [])
     criados = AUTH.criar_lote(usuarios, solucoes)
     detalhe = f"{len(criados)} usuário(s): {_lista_curta([u.usuario for u, _ in criados])}"
     if solucoes:
         detalhe += f". Acesso a {_nomes_solucoes(solucoes)}"
     AUTH.registrar(autor, "Criou usuários em lote", detalhe)
-    return {"criados": [{**_publico(u), "senha_temporaria": s} for u, s in criados]}
+    # O envio roda em segundo plano: a tela recebe as senhas na hora e acompanha os e-mails.
+    envio_id, envios = _iniciar_envio(criados, autor) if enviar_email else (None, {})
+    return {"envio": envio_id, "intervalo_s": CFG.email_intervalo_s,
+            "criados": [{**_publico(u), "senha_temporaria": s, "email_envio": envios.get(u.id)} for u, s in criados]}
+
+
+@app.get("/api/usuarios/envios/{envio_id}")
+def api_envio_acessos(envio_id: str, _: Usuario = Depends(exigir_admin)) -> dict:
+    estado = ENVIOS.get(envio_id)
+    if estado is None:
+        raise HTTPException(404, "Envio não encontrado (o portal pode ter sido reiniciado).")
+    resultado = dict(estado["resultado"])
+    return {"terminado": estado["terminado"], "total": estado["total"],
+            "feitos": sum(1 for r in resultado.values() if r["para"] and not r["pendente"]),
+            "resultado": {str(k): v for k, v in resultado.items()}}
 
 
 @app.patch("/api/usuarios/{uid}")
@@ -1030,6 +1151,7 @@ def api_editar_usuario(
     perfil: str | None = Body(None),
     ativo: bool | None = Body(None),
     solucoes: list[str] | None = Body(None),
+    email: str | None = Body(None),
     autor: Usuario = Depends(exigir_admin),
 ) -> dict:
     antes = AUTH.obter(uid)
@@ -1041,13 +1163,15 @@ def api_editar_usuario(
         _validar_solucoes([s for s in solucoes if s not in acessos_antes])  # so as novas liberacoes
         # Liberacao antiga de solucao so de administradores nao bloqueia a edicao: sai da lista.
         solucoes = [s for s in solucoes if not ger().solucoes[s].somente_admin]
-    atualizado = AUTH.atualizar(uid, nome=nome, perfil=perfil, ativo=ativo, autor=autor)
+    atualizado = AUTH.atualizar(uid, nome=nome, perfil=perfil, ativo=ativo, autor=autor, email=email)
     if solucoes is not None:
         AUTH.definir_acessos(uid, [] if atualizado.admin else solucoes)
 
     mudancas = []
     if atualizado.nome != antes.nome:
         mudancas.append(f"nome para '{atualizado.nome}'")
+    if atualizado.email != antes.email:
+        mudancas.append(f"e-mail para '{atualizado.email}'" if atualizado.email else "tirou o e-mail")
     if atualizado.perfil != antes.perfil:
         mudancas.append("perfil para administrador" if atualizado.admin else "perfil para usuário")
     if atualizado.ativo != antes.ativo:

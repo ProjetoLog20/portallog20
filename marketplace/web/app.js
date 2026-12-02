@@ -167,6 +167,29 @@ function baixarTexto(nome, texto) {
 
 function hojeIso() { return new Date().toISOString().slice(0, 10); }
 
+const EMAIL_RE = /^[^@\s<>"]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,}$/;
+
+/** E-mail que o portal usa: o informado ou, em branco, o login quando ele é um e-mail. */
+const emailEfetivo = (email, login) => (email || "").trim() || (EMAIL_RE.test(login || "") ? login : "");
+
+/** Caixa "Enviar login e senha por e-mail": desligada, com o motivo, sem SMTP configurado. */
+function caixaEnviarEmail(id, texto) {
+  const ok = !!estadoUsuarios.dados?.email_configurado;
+  return h("div", { class: "campo campo-check" },
+    h("input", { id, type: "checkbox", checked: ok, disabled: !ok }),
+    h("label", { for: id }, texto),
+    h("small", {}, ok ? "Usa o servidor de e-mail configurado em Alertas. A senha também aparece aqui ao final."
+      : "Configure o servidor de e-mail em Alertas → E-mail para poder enviar."));
+}
+
+/** Linha de resultado do envio: "Enviado para x" ou o motivo de não ter ido. */
+function textoEnvio(envio) {
+  if (!envio) return null;
+  if (envio.pendente) return h("span", { class: "sub" }, `Na fila: ${envio.para}`);
+  return envio.enviado ? h("span", { class: "texto-ok" }, `Enviado para ${envio.para}`)
+    : h("span", { class: "texto-erro" }, envio.para ? `Não enviado para ${envio.para}: ${envio.erro}` : envio.erro);
+}
+
 function painelSenha(titulo, senha, extra) {
   return h("div", { class: "senha-temp", role: "alert" },
     h("strong", {}, titulo),
@@ -1134,8 +1157,12 @@ async function carregarUsuarios() {
   return estadoUsuarios.dados;
 }
 
+/** Senha temporária com prazo vencido: só o administrador gera outra (Redefinir senha). */
+const senhaVencida = (u) => u.trocar_senha && u.senha_temp_ate && u.senha_temp_ate * 1000 < Date.now();
+
 function situacaoUsuario(u) {
   if (!u.ativo) return pilula("parado", "Desativado");
+  if (senhaVencida(u)) return pilula("com_problema", "Senha temporária vencida");
   if (u.trocar_senha) return pilula("iniciando", "Aguardando 1º acesso");
   return pilula("rodando", "Ativo");
 }
@@ -1323,7 +1350,10 @@ function dialogoUsuario(u) {
         h("input", { id: "u-nome", name: "nome", type: "text", value: u?.nome || "", required: true, autocomplete: "off", maxlength: 120 })),
       h("div", { class: "campo" }, h("label", { for: "u-usuario" }, "Login"),
         h("input", { id: "u-usuario", name: "usuario", type: "text", value: u?.usuario || "", required: true, disabled: !novo, autocomplete: "off", pattern: "[a-zA-Z0-9._@\\-]{3,60}" }),
-        h("small", {}, novo ? "Ex.: maria.silva ou a matrícula. Não é alterado depois." : "O login não pode ser alterado."))),
+        h("small", {}, novo ? "Ex.: maria.silva ou a matrícula. Não é alterado depois." : "O login não pode ser alterado.")),
+      h("div", { class: "campo" }, h("label", { for: "u-email" }, "E-mail"),
+        h("input", { id: "u-email", name: "email", type: "email", value: u?.email || "", autocomplete: "off", maxlength: 254 }),
+        h("small", {}, "Opcional. Em branco, se o login for um e-mail, ele é usado."))),
     h("fieldset", { class: "grupo-campos" },
       h("legend", {}, "Perfil"),
       h("div", { class: "opcoes-perfil" },
@@ -1336,6 +1366,7 @@ function dialogoUsuario(u) {
       h("input", { id: "u-ativo", name: "ativo", type: "checkbox", checked: u.ativo, disabled: u.id === eu.id }),
       h("label", { for: "u-ativo" }, "Pode entrar no portal"),
       h("small", {}, u.id === eu.id ? "Você não pode desativar a própria conta." : "Desmarque para bloquear o acesso sem apagar a pessoa.")),
+    novo ? caixaEnviarEmail("u-enviar", "Enviar login e senha por e-mail") : null,
     erro);
 
   const sincronizar = () => {
@@ -1385,16 +1416,27 @@ function dialogoUsuario(u) {
     const solucoesSel = perfil === "admin" ? [] : escolha.marcados();
     try {
       if (novo) {
-        const r = await api("/api/usuarios", { method: "POST", body: { usuario: form.usuario.value.trim(), nome: form.nome.value, perfil, solucoes: solucoesSel } });
+        const enviar = !!form.querySelector("#u-enviar")?.checked;
+        const email = form.email.value.trim();
+        if (enviar && !emailEfetivo(email, form.usuario.value.trim())) {
+          erro.textContent = "Informe o e-mail para enviar o acesso (ou desmarque o envio).";
+          erro.hidden = false;
+          return;
+        }
+        const r = await api("/api/usuarios", { method: "POST", body: { usuario: form.usuario.value.trim(), nome: form.nome.value, perfil, solucoes: solucoesSel, email, enviar_email: enviar } });
         dlg.close();
         dialogo({
           titulo: "Usuário criado",
-          corpo: painelSenha(`Senha temporária de ${r.usuario.nome} (login ${r.usuario.usuario})`, r.senha_temporaria),
+          corpo: [
+            painelSenha(`Senha temporária de ${r.usuario.nome} (login ${r.usuario.usuario})`, r.senha_temporaria,
+              r.email?.enviado ? "O login e a senha foram enviados por e-mail. No primeiro acesso o usuário cria uma senha própria." : undefined),
+            r.email ? h("p", { class: "nota" }, textoEnvio(r.email)) : null,
+          ],
           rodape: h("button", { type: "button", class: "botao primario", onclick: (e) => e.target.closest("dialog").close() }, "Concluir"),
           aoFechar: async () => { await carregarUsuarios(); pintarUsuarios(); },
         });
       } else {
-        await api(`/api/usuarios/${u.id}`, { method: "PATCH", body: { nome: form.nome.value, perfil, ativo: form.ativo.checked, solucoes: solucoesSel } });
+        await api(`/api/usuarios/${u.id}`, { method: "PATCH", body: { nome: form.nome.value, email: form.email.value.trim(), perfil, ativo: form.ativo.checked, solucoes: solucoesSel } });
         dlg.close();
         toast("Alterações salvas.");
         if (u.id === eu.id) { eu = await api("/api/auth/eu"); montarTopo(); }
@@ -1406,13 +1448,13 @@ function dialogoUsuario(u) {
 
 /* ----- importar em lote ----- */
 
-/** Lê "login; nome; perfil" por linha. Aceita ; , ou tabulação (colar do Excel). */
+/** Lê "login; nome; perfil; e-mail" por linha. Aceita ; , ou tabulação (colar do Excel). */
 function lerLinhasLote(texto) {
   const linhas = texto.replace(/\r/g, "").split("\n").map((l) => l.trim()).filter(Boolean);
   const itens = linhas.map((linha) => {
     const sep = linha.includes("\t") ? "\t" : linha.includes(";") ? ";" : ",";
     const campos = linha.split(sep).map((c) => c.trim().replace(/^"(.*)"$/, "$1").trim());
-    return { usuario: campos[0] || "", nome: (campos[1] || "").replace(/\s+/g, " "), perfilTexto: campos[2] || "" };
+    return { usuario: campos[0] || "", nome: (campos[1] || "").replace(/\s+/g, " "), perfilTexto: campos[2] || "", email: campos[3] || "" };
   });
   if (itens.length && ["usuario", "login", "matricula", "user"].includes(normalizar(itens[0].usuario))) itens.shift();
   return itens;
@@ -1427,6 +1469,7 @@ function validarLote(itens, existentes) {
     if (!USUARIO_RE.test(it.usuario)) erro = "Login inválido: 3 a 60 letras, números, ponto, hífen, _ ou @.";
     else if (!it.nome) erro = "Falta o nome.";
     else if (!perfil) erro = `Perfil "${it.perfilTexto}" não reconhecido: use usuário ou administrador.`;
+    else if (it.email && !EMAIL_RE.test(it.email)) erro = `E-mail inválido: ${it.email}`;
     else if (existentes.has(chave)) erro = "Já existe um usuário com este login.";
     else if (vistos.has(chave)) erro = `Repetido (linha ${vistos.get(chave)}).`;
     if (!vistos.has(chave)) vistos.set(chave, i + 1);
@@ -1465,12 +1508,13 @@ function dialogoImportar() {
       : comErro.length ? h("span", { class: "texto-erro" }, `${plural(comErro.length, "linha precisa", "linhas precisam")} de ajuste. Corrija no texto acima. Só é possível criar quando os erros forem corrigidos.`)
         : `${plural(prontos, "pessoa pronta", "pessoas prontas")} para criar.`);
     previa.replaceChildren(itens.length ? h("table", { class: "tabela-simples" },
-      h("thead", {}, h("tr", {}, ["Linha", "Login", "Nome", "Perfil", ""].map((t) => h("th", {}, t)))),
+      h("thead", {}, h("tr", {}, ["Linha", "Login", "Nome", "Perfil", "E-mail", ""].map((t) => h("th", {}, t)))),
       h("tbody", {}, itens.map((i) => {
         const erro = i.erro || errosServidor.get(i.linha);
         return h("tr", { class: erro ? "linha-erro" : "" },
           h("td", { class: "sub" }, i.linha), h("td", {}, h("code", {}, i.usuario || "—")), h("td", {}, i.nome || "—"),
           h("td", {}, i.perfil === "admin" ? "Administrador" : "Usuário"),
+          h("td", {}, emailEfetivo(i.email, i.usuario) || h("span", { class: "sub" }, "—")),
           h("td", {}, erro ? h("span", { class: "texto-erro" }, erro) : h("span", { class: "texto-ok" }, "Ok")));
       }))) : null);
   };
@@ -1492,13 +1536,14 @@ function dialogoImportar() {
       h("div", { class: "campo" },
         h("label", { for: "lote-texto" }, "Lista de pessoas"),
         texto,
-        h("small", { id: "lote-ajuda" }, "Uma pessoa por linha: login, nome, perfil. O perfil é opcional (padrão: usuário). "
-          + "É possível colar direto do Excel, com as colunas nessa ordem.")),
+        h("small", { id: "lote-ajuda" }, "Uma pessoa por linha: login, nome, perfil, e-mail. Perfil (padrão: usuário) e e-mail são opcionais; "
+          + "sem e-mail, o login é usado quando for um e-mail. É possível colar direto do Excel, com as colunas nessa ordem.")),
       h("div", { class: "linha-botoes" },
         h("label", { for: "lote-arquivo", class: "botao pequeno" }, "Abrir arquivo CSV"), arquivo,
-        h("button", { type: "button", class: "botao pequeno sutil", onclick: () => baixarCsv("modelo-usuarios.csv", [["login", "nome", "perfil"], ["maria.silva", "Maria Silva", "usuario"], ["10452", "Ana Paula Lima", "usuario"]]) }, "Baixar modelo"))),
+        h("button", { type: "button", class: "botao pequeno sutil", onclick: () => baixarCsv("modelo-usuarios.csv", [["login", "nome", "perfil", "email"], ["maria.silva", "Maria Silva", "usuario", "maria.silva@empresa.com.br"], ["10452", "Ana Paula Lima", "usuario", ""]]) }, "Baixar modelo"))),
     h("fieldset", { class: "grupo-campos" }, h("legend", {}, "Liberar para todos os importados"), escolha.el,
       h("p", { class: "nota" }, "Opcional. Administradores da lista já veem tudo.")),
+    caixaEnviarEmail("lote-enviar", "Enviar login e senha por e-mail para quem tem e-mail"),
     h("div", {}, resumo, previa),
     erroGeral);
 
@@ -1514,14 +1559,15 @@ function dialogoImportar() {
   criar.addEventListener("click", async () => {
     erroGeral.hidden = true;
     criar.disabled = true;
-    criar.textContent = "Criando…";
+    const enviar = !!document.getElementById("lote-enviar")?.checked;
+    criar.textContent = enviar ? "Criando e enviando…" : "Criando…";
     try {
       const r = await api("/api/usuarios/lote", {
         method: "POST",
-        body: { usuarios: itens.map((i) => ({ usuario: i.usuario, nome: i.nome, perfil: i.perfil })), solucoes: escolha.marcados() },
+        body: { usuarios: itens.map((i) => ({ usuario: i.usuario, nome: i.nome, perfil: i.perfil, email: i.email })), solucoes: escolha.marcados(), enviar_email: enviar },
       });
       dlg.close();
-      dialogoResultadoLote(r.criados, escolha.marcados());
+      dialogoResultadoLote(r.criados, escolha.marcados(), r.envio, r.intervalo_s || 0);
     } catch (e) {
       errosServidor = new Map((e.dados?.problemas || []).map((p) => [p.linha, p.erro]));
       erroGeral.textContent = e.message;
@@ -1531,37 +1577,92 @@ function dialogoImportar() {
   });
 }
 
-function dialogoResultadoLote(criados, solucoes) {
+function dialogoResultadoLote(criados, solucoes, envioId = null, intervalo = 0) {
   const nomesSol = estadoUsuarios.dados.solucoes.filter((s) => solucoes.includes(s.id)).map((s) => s.nome);
-  const linhas = [["login", "nome", "senha_temporaria"], ...criados.map((c) => [c.usuario, c.nome, c.senha_temporaria])];
   const textoCopia = criados.map((c) => `${c.usuario}\t${c.nome}\t${c.senha_temporaria}`).join("\n");
+  const comEnvio = criados.some((c) => c.email_envio);
+  const celulas = new Map();  // id do usuário -> célula da coluna E-mail
+  const resumoEnvio = h("p", { "aria-live": "polite" });
   let baixou = false;
+  let acompanhando = !!envioId;
+  let timer = null;
+
+  // Todos receberam por e-mail: fechar sem baixar não perde nada.
+  const todosEnviados = () => comEnvio && criados.every((c) => c.email_envio?.enviado);
+  const pintarEnvio = (perdido = false) => {
+    for (const c of criados) celulas.get(c.id)?.replaceChildren(textoEnvio(c.email_envio) || "");
+    if (!comEnvio) return;
+    const comEmail = criados.filter((c) => c.email_envio?.para);
+    const enviados = criados.filter((c) => c.email_envio?.enviado).length;
+    const pendentes = comEmail.filter((c) => c.email_envio.pendente).length;
+    if (perdido) {
+      resumoEnvio.className = "texto-erro";
+      resumoEnvio.textContent = `Não foi possível acompanhar o envio (o portal pode ter sido reiniciado). ${plural(enviados, "e-mail confirmado", "e-mails confirmados")}; para as demais pessoas, entregue a senha abaixo ou use Redefinir senha.`;
+    } else if (pendentes) {
+      const minutos = Math.ceil((pendentes * intervalo) / 60);
+      resumoEnvio.className = "nota";
+      resumoEnvio.textContent = `Enviando e-mails: ${comEmail.length - pendentes} de ${comEmail.length}`
+        + (minutos > 1 ? ` (cerca de ${minutos} min para terminar; pode fechar esta janela, o envio continua)` : "") + ".";
+    } else {
+      resumoEnvio.className = enviados === criados.length ? "texto-ok" : "texto-erro";
+      resumoEnvio.textContent = enviados === criados.length ? `Login e senha enviados por e-mail para ${plural(enviados, "pessoa", "pessoas")}.`
+        : `${plural(enviados, "e-mail enviado", "e-mails enviados")} de ${criados.length}. Entregue a senha às demais pessoas (veja a coluna E-mail).`;
+    }
+    if (todosEnviados()) baixou = true;
+  };
+  const consultar = async () => {
+    timer = null;
+    if (!acompanhando) return;
+    try {
+      const r = await api(`/api/usuarios/envios/${envioId}`);
+      for (const c of criados) if (r.resultado[c.id]) c.email_envio = r.resultado[c.id];
+      pintarEnvio();
+      if (r.terminado) acompanhando = false;
+    } catch (e) {
+      if (e.status === 404) { acompanhando = false; pintarEnvio(true); return; }
+      // Falha passageira da rede: tenta de novo na próxima volta.
+    }
+    if (acompanhando) timer = setTimeout(consultar, 3000);
+  };
+
   const dlg = dialogo({
     titulo: `${plural(criados.length, "usuário criado", "usuários criados")}`,
     descricao: nomesSol.length ? `Com acesso a ${nomesSol.join(", ")}.` : "Sem sistemas liberados ainda. Use o painel de Acessos para liberar.",
     largo: true,
     corpo: [
+      comEnvio ? resumoEnvio : null,
       h("div", { class: "senha-temp" },
         h("strong", {}, "Salve as senhas agora"),
         h("small", {}, "Elas não serão mostradas de novo. Entregue cada senha somente à pessoa dona do login e apague o arquivo depois. No primeiro acesso cada um cria a própria senha.")),
       h("div", { class: "tabela-rolagem limite" }, h("table", { class: "tabela-simples" },
-        h("thead", {}, h("tr", {}, h("th", {}, "Login"), h("th", {}, "Nome"), h("th", {}, "Senha temporária"))),
-        h("tbody", {}, criados.map((c) => h("tr", {}, h("td", {}, h("code", {}, c.usuario)), h("td", {}, c.nome), h("td", {}, h("code", { class: "senha" }, c.senha_temporaria))))))),
+        h("thead", {}, h("tr", {}, h("th", {}, "Login"), h("th", {}, "Nome"), h("th", {}, "Senha temporária"), comEnvio ? h("th", {}, "E-mail") : null)),
+        h("tbody", {}, criados.map((c) => {
+          const td = comEnvio ? h("td", {}) : null;
+          if (td) celulas.set(c.id, td);
+          return h("tr", {}, h("td", {}, h("code", {}, c.usuario)), h("td", {}, c.nome), h("td", {}, h("code", { class: "senha" }, c.senha_temporaria)), td);
+        })))),
     ],
     rodape: [
       h("button", { type: "button", class: "botao", onclick: (ev) => copiar(textoCopia, ev.currentTarget) }, "Copiar tudo"),
-      h("button", { type: "button", class: "botao", onclick: () => { baixou = true; baixarCsv(`usuarios-criados-${hojeIso()}.csv`, linhas); } }, "Baixar planilha"),
+      h("button", { type: "button", class: "botao", onclick: () => {
+        baixou = true;
+        baixarCsv(`usuarios-criados-${hojeIso()}.csv`, [["login", "nome", "senha_temporaria", "email", "enviado_por_email"],
+          ...criados.map((c) => [c.usuario, c.nome, c.senha_temporaria, c.email || "",
+            c.email_envio?.enviado ? "sim" : c.email_envio?.pendente ? "na fila" : "não"])]);
+      } }, "Baixar planilha"),
       h("span", { class: "espaco" }),
       h("button", {
         type: "button", class: "botao primario",
         onclick: async () => {
-          if (!baixou && !(await confirmar({ titulo: "Fechar sem baixar as senhas?", texto: "Depois de fechar, só é possível gerar senhas novas com Redefinir senha, uma pessoa por vez.", botao: "Fechar mesmo assim" }))) return;
+          if (!baixou && !(await confirmar({ titulo: "Fechar sem baixar as senhas?", texto: "Depois de fechar, só é possível gerar senhas novas com Redefinir senha, uma pessoa por vez. Os e-mails que estão na fila continuam sendo enviados.", botao: "Fechar mesmo assim" }))) return;
           dlg.close();
         },
       }, "Concluir"),
     ],
-    aoFechar: async () => { await carregarUsuarios(); pintarUsuarios(); },
+    aoFechar: async () => { acompanhando = false; if (timer) clearTimeout(timer); await carregarUsuarios(); pintarUsuarios(); },
   });
+  pintarEnvio();
+  if (acompanhando) timer = setTimeout(consultar, 1500);
   // Esc também passa pela confirmação.
   dlg.addEventListener("cancel", (ev) => { if (!baixou) { ev.preventDefault(); dlg.querySelector(".dialogo-rodape .primario").click(); } });
 }

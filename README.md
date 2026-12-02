@@ -280,6 +280,8 @@ use `http://<ip>:9101` como endereço público. As portas internas (8101 em dian
 | `PORTAL_BIND_SOLUCOES` | `127.0.0.1` | `0.0.0.0` publica as soluções na rede |
 | `PORTAL_HOST` / `PORTAL_PORTA` | `127.0.0.1` / `8000` | Onde o portal escuta |
 | `PORTAL_SESSAO_HORAS` | `12` | Horas sem uso até o login vencer (cada uso renova; no máximo 30 dias desde o login) |
+| `PORTAL_SENHA_TEMPORARIA_DIAS` | `7` | Dias de validade da senha temporária (criar usuário, redefinir senha). `0` = não vence |
+| `PORTAL_EMAIL_INTERVALO` | `2.5` | Segundos entre um e-mail e outro no envio de acessos em lote (limite do provedor) |
 | `PORTAL_COOKIE_SEGURO` | `true` com `https://` no `PORTAL_URL_BASE` | Cookie de sessão só em conexão segura |
 | `PORTAL_BIND_PORTAL` | `0.0.0.0` | `127.0.0.1` fecha a porta 8000 para a rede (com HTTPS, o portal fica só pelo Caddy) |
 | `PORTAL_PORTA_HTTPS` / `PORTAL_PORTA_HTTP` | `443` / `80` | Portas do Caddy na VM para o portal em https e o redirecionamento |
@@ -301,19 +303,40 @@ use `http://<ip>:9101` como endereço público. As portas internas (8101 em dian
 Em **Usuários → Importar em lote**, cole uma pessoa por linha (ou abra um `.csv`):
 
 ```
-login;nome;perfil
-maria.silva;Maria Silva
+login;nome;perfil;email
+maria.silva;Maria Silva;;maria.silva@empresa.com.br
 10452;Ana Paula Lima;usuario
-joao.souza;João Souza;administrador
+joao.souza;João Souza;administrador;joao.souza@empresa.com.br
 ```
 
 - O separador pode ser `;`, `,` ou tabulação (colar direto do Excel). A linha de cabeçalho é opcional.
 - O perfil é opcional (padrão: usuário). Marque os sistemas que todos os importados recebem.
+- O e-mail é opcional; em branco, o login é usado quando ele é um e-mail.
 - A prévia aponta login inválido, repetido ou já cadastrado. **Ou cria todos, ou nenhum.**
 - No fim, baixe a planilha com as senhas temporárias: elas não aparecem de novo. Entregue
   cada senha só à pessoa dona do login e apague o arquivo depois. No primeiro acesso cada um
   cria a própria senha.
 - Máximo de 500 pessoas por vez.
+
+## Enviar o acesso por e-mail
+
+Ao criar um usuário (um a um ou em lote), marque **Enviar login e senha por e-mail**: quem tem
+e-mail no cadastro recebe o endereço do portal, o login e a senha temporária. O envio usa o
+servidor de e-mail configurado em **Alertas → E-mail** (sem ele, a opção fica desligada). A conta
+é criada mesmo se o envio falhar; o resultado de cada pessoa aparece no final e a senha continua
+na tela para entregar à mão.
+
+- No lote, os e-mails saem em segundo plano, um a cada `PORTAL_EMAIL_INTERVALO` segundos (padrão
+  2,5 s, abaixo do limite de cerca de 30 por minuto do Office 365). As senhas aparecem na hora e a
+  coluna E-mail acompanha o envio; dá para fechar a janela que o envio continua. Se o portal
+  reiniciar no meio, os que estavam na fila não vão (use **Redefinir senha** para eles).
+- Se o provedor responder com falha temporária (limite de envio), o portal espera 1 minuto e tenta
+  de novo. O mesmo erro 3 vezes seguidas (ex.: remetente recusado) interrompe o envio.
+- A senha temporária vence em `PORTAL_SENHA_TEMPORARIA_DIAS` dias (padrão 7; o e-mail diz a
+  data) e deixa de valer quando a pessoa cria a própria senha. Vencida, o login avisa e a lista
+  de usuários mostra **Senha temporária vencida**: use **Redefinir senha**. Senhas temporárias de
+  antes desta versão não vencem.
+- Use um remetente que não seja caixa compartilhada: a pasta de enviados guarda as senhas.
 
 ## Segurança
 
