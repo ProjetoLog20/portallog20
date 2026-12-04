@@ -1074,8 +1074,21 @@ def _mensagem_acesso(u: Usuario, senha: str) -> tuple[str, str]:
         "Ao acessar pela primeira vez, você precisará criar a sua própria senha.\n" + validade)
 
 
+def _mensagem_redefinida(u: Usuario, senha: str) -> tuple[str, str]:
+    portal = CFG.url_publica or CFG.url_base
+    validade = (f"Essa senha temporária vale até {datetime.fromtimestamp(u.senha_temp_ate).strftime('%d/%m/%Y')}.\n"
+                if u.senha_temp_ate else "")
+    return "Nova senha do Portal de Soluções LOG20", (
+        f"Olá, {u.nome}.\n\n"
+        "A sua senha no Portal de Soluções LOG20 foi redefinida pelo administrador.\n\n"
+        f"Endereço: {portal}\n"
+        f"Login: {u.usuario}\n"
+        f"Senha temporária: {senha}\n\n"
+        "Ao acessar, você precisará criar a sua própria senha. A senha anterior deixou de valer.\n" + validade)
+
+
 def _enviar_acessos(criados: list[tuple[Usuario, str]], autor: Usuario, resultado: dict | None = None,
-                    intervalo: float = 0.0) -> dict[int, dict]:
+                    intervalo: float = 0.0, mensagem=None) -> dict[int, dict]:
     """Envia login e senha temporaria para quem tem e-mail. {id: {"para", "enviado", "pendente", "erro"}}.
 
     `resultado` (opcional) e atualizado a cada mensagem: e o que a tela consulta no envio em lote."""
@@ -1095,7 +1108,7 @@ def _enviar_acessos(criados: list[tuple[Usuario, str]], autor: Usuario, resultad
         u = com_email[i][0]
         resultado[u.id] = {"para": u.email, "enviado": not erro, "pendente": False, "erro": erro}
 
-    mensagens = [(u.email, *_mensagem_acesso(u, s)) for u, s in com_email]
+    mensagens = [(u.email, *(mensagem or _mensagem_acesso)(u, s)) for u, s in com_email]
     try:
         correio.enviar_varios(smtp, mensagens, intervalo=intervalo, progresso=anotar)
     except correio.ErroCorreio as exc:
@@ -1259,13 +1272,19 @@ def api_editar_usuario(
 
 
 @app.post("/api/usuarios/{uid}/redefinir-senha")
-def api_redefinir_senha(uid: int, autor: Usuario = Depends(exigir_admin)) -> dict:
+def api_redefinir_senha(uid: int, enviar_email: bool = Body(False, embed=True),
+                        autor: Usuario = Depends(exigir_admin)) -> dict:
     if uid == autor.id:
         raise HTTPException(400, "Para mudar a sua propria senha use 'Trocar senha'.")
     alvo = AUTH.obter(uid)
     senha = AUTH.redefinir_senha(uid)
     AUTH.registrar(autor, "Redefiniu senha", alvo.usuario if alvo else str(uid))
-    return {"senha_temporaria": senha}
+    # A senha ja mudou; se o e-mail falhar, ela continua na tela para entregar a mao.
+    envio = None
+    if enviar_email:
+        atual = AUTH.obter(uid)  # com o prazo novo da senha temporaria
+        envio = _enviar_acessos([(atual, senha)], autor, mensagem=_mensagem_redefinida)[uid]
+    return {"senha_temporaria": senha, "email": envio}
 
 
 @app.post("/api/usuarios/situacao")

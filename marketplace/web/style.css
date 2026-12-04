@@ -443,7 +443,7 @@ a.tile:hover .tile-nome { color: var(--link); }
 /* ===================== formulários ===================== */
 .campo label { display: block; font-weight: 600; font-size: 14px; margin-bottom: 6px; }
 .campo small { display: block; color: var(--suave); font-size: 12.5px; margin-top: 5px; }
-.campo input[type="text"], .campo input[type="password"], .campo input[type="number"], .campo input[type="url"], .campo select, .campo textarea {
+.campo input[type="text"], .campo input[type="password"], .campo input[type="number"], .campo input[type="url"], .campo input[type="email"], .campo select, .campo textarea {
   width: 100%; min-height: 42px; padding: 9px 12px;
   border: 1px solid var(--linha-forte); border-radius: var(--raio-p);
   background: var(--superficie); color: var(--texto); font: inherit;
@@ -464,6 +464,7 @@ a.tile:hover .tile-nome { color: var(--link); }
 .grupo-campos { border: 0; padding: 0; margin: 0; min-width: 0; }
 .grupo-campos legend { font-weight: 600; font-size: 14px; padding: 0; margin-bottom: 8px; }
 .form-grade { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
+.form-grade .campo-largo { grid-column: 1 / -1; }
 .form-usuario { display: flex; flex-direction: column; gap: 22px; }
 
 .opcoes-perfil { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
