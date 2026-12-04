@@ -216,6 +216,11 @@ class Autenticacao:
             # Senhas temporarias de antes do prazo ficam sem vencimento (NULL).
             if "senha_temp_ate" not in colunas:
                 db.execute("ALTER TABLE usuarios ADD COLUMN senha_temp_ate REAL")
+            # Login que e um e-mail e campo E-mail vazio (contas de antes do campo): o login vira o
+            # e-mail, como no cadastro novo. Assim o envio de acesso e o "Esqueci minha senha" funcionam.
+            for uid, login in db.execute("SELECT id, usuario FROM usuarios WHERE email = ''").fetchall():
+                if EMAIL_RE.match(login):
+                    db.execute("UPDATE usuarios SET email = ? WHERE id = ?", (login, uid))
             # Senha temporaria pedida pela pessoa ("Esqueci minha senha"), ainda nao usada.
             if "senha_reset_hash" not in colunas:
                 db.execute("ALTER TABLE usuarios ADD COLUMN senha_reset_hash TEXT")
