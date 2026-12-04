@@ -216,12 +216,12 @@ function dialogo({ titulo, descricao, corpo, rodape, largo = false, aoFechar }) 
   return dlg;
 }
 
-function confirmar({ titulo, texto, botao, perigo = false }) {
+function confirmar({ titulo, texto, botao, perigo = false, extra = null }) {
   return new Promise((resolve) => {
     let ok = false;
     const dlg = dialogo({
       titulo,
-      corpo: h("p", { class: "dialogo-texto" }, texto),
+      corpo: [h("p", { class: "dialogo-texto" }, texto), extra],
       rodape: [
         h("button", { type: "button", class: "botao", onclick: () => dlg.close() }, "Cancelar"),
         h("button", { type: "button", class: `botao ${perigo ? "perigo-cheio" : "primario"}`, onclick: () => { ok = true; dlg.close(); } }, botao),
@@ -1422,13 +1422,26 @@ function dialogoUsuario(u) {
 
   const redefinir = novo || u.id === eu.id ? null : h("button", {
     type: "button", class: "botao sutil", onclick: async () => {
-      if (!(await confirmar({ titulo: `Redefinir a senha de ${u.nome}?`, texto: "A senha atual deixa de ser válida e o usuário é desconectado do portal. Uma senha temporária é gerada para que o usuário possa acessar.", botao: "Redefinir senha" }))) return;
+      // Envio por e-mail: marcado quando o portal tem e-mail configurado e a pessoa tem e-mail no cadastro.
+      const podeEnviar = !!estadoUsuarios.dados?.email_configurado && !!u.email;
+      const caixa = h("input", { type: "checkbox", id: "redef-enviar", checked: podeEnviar, disabled: !podeEnviar });
+      const opcaoEmail = h("div", { class: "campo campo-check topo-16" }, caixa,
+        h("label", { for: "redef-enviar" }, "Enviar a nova senha por e-mail"),
+        h("small", {}, podeEnviar ? `Para ${u.email}. A senha também aparece na tela ao final.`
+          : !u.email ? "Sem e-mail no cadastro: preencha o campo E-mail desta pessoa para poder enviar."
+            : "Configure o servidor de e-mail em Alertas → Ajustes → E-mail para poder enviar."));
+      if (!(await confirmar({ titulo: `Redefinir a senha de ${u.nome}?`, texto: "A senha atual deixa de ser válida e o usuário é desconectado do portal. Uma senha temporária é gerada para que o usuário possa acessar.", botao: "Redefinir senha", extra: opcaoEmail }))) return;
       try {
-        const r = await api(`/api/usuarios/${u.id}/redefinir-senha`, { method: "POST" });
+        const enviar = caixa.checked;
+        const r = await api(`/api/usuarios/${u.id}/redefinir-senha`, { method: "POST", body: { enviar_email: enviar } });
         dlg.close();
         dialogo({
           titulo: "Senha redefinida",
-          corpo: painelSenha(`Nova senha temporária de ${u.nome}`, r.senha_temporaria),
+          corpo: [
+            painelSenha(`Nova senha temporária de ${u.nome}`, r.senha_temporaria,
+              r.email?.enviado ? "A nova senha foi enviada por e-mail. No primeiro acesso o usuário cria uma senha própria." : undefined),
+            r.email ? h("p", { class: "nota" }, textoEnvio(r.email)) : null,
+          ],
           rodape: h("button", { type: "button", class: "botao primario", onclick: (ev) => ev.target.closest("dialog").close() }, "Concluir"),
           aoFechar: async () => { await carregarUsuarios(); pintarUsuarios(); },
         });
