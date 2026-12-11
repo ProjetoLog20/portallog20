@@ -23,7 +23,7 @@ SQLite local). Os dois são mantidos ao atualizar ou reiniciar.
 
 [build]
 repositorio = "https://github.com/ProjetoLog20/Jornada-da-lideranca.git"
-ref = "portal-log20"
+ref = "master"
 dockerfile = "Dockerfile"
 
 [execucao]
