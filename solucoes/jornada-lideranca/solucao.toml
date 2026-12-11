@@ -22,7 +22,7 @@ SQLite local). Os dois são mantidos ao atualizar ou reiniciar.
 """
 
 [build]
-repositorio = "https://github.com/JungGustavo/Jornada-da-lideranca.git"
+repositorio = "https://github.com/ProjetoLog20/Jornada-da-lideranca.git"
 ref = "portal-log20"
 dockerfile = "Dockerfile"
 
